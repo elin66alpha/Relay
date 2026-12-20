@@ -52,8 +52,8 @@ keywords: env, .env, 配置, 环境变量, PORT, HOST, RELAY_DEFAULT_DIR, AGENT_
 | 变量 | 说明 |
 |---|---|
 | `ENABLE_QUOTA_WATCH` | 监视额度窗口重置，用于提醒和定时消息 |
-| `QUOTA_POLL_MS` | 轮询间隔 |
 | `ENABLE_CLAUDE_KEEPALIVE` | 保持 Claude 五小时窗口持续计时，见[定时消息](scheduled-messages.md) |
+| `ENABLE_CODEX_KEEPALIVE` | 保持 Codex 五小时窗口持续计时 |
 | `CLAUDE_KEEPALIVE_MODEL` | 保活请求使用的模型 |
 
 ## 离线推送

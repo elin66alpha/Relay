@@ -52,8 +52,8 @@ For `RELAY_WORKSPACE_ROOT` and `RELAY_FS_ROOTS` see [File access: open or isolat
 | Variable | Meaning |
 |---|---|
 | `ENABLE_QUOTA_WATCH` | watch for quota window resets, for alerts and scheduled messages |
-| `QUOTA_POLL_MS` | polling interval |
 | `ENABLE_CLAUDE_KEEPALIVE` | keeps Claude's five-hour window cycling, see [Scheduled messages](scheduled-messages.md) |
+| `ENABLE_CODEX_KEEPALIVE` | keeps Codex's five-hour window cycling |
 | `CLAUDE_KEEPALIVE_MODEL` | model used by the keepalive request |
 
 ## Offline push

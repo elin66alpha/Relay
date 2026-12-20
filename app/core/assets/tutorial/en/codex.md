@@ -35,4 +35,4 @@ Codex's sandbox ends each command's process group when the command returns, so a
 
 ## Quota
 
-[Quota usage](quota-usage.md) shows the five-hour and weekly quota, and you can set [scheduled messages](scheduled-messages.md). Checking quota sends one minimal request to read the rate-limit headers and can use a little quota. Updating Codex refreshes the model catalog.
+[Quota usage](quota-usage.md) shows the five-hour and weekly quota, and you can set [scheduled messages](scheduled-messages.md). Checking quota sends one minimal request to read the rate-limit headers and can use a little quota; the backend also sends it around each reset to keep the five-hour window cycling (see [Codex keepalive](scheduled-messages.md)). Updating Codex refreshes the model catalog.

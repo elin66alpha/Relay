@@ -294,6 +294,7 @@ async function startServer(browserPath) {
       RELAY_BROWSER: launcher,
       ENABLE_QUOTA_WATCH: 'false',
       ENABLE_CLAUDE_KEEPALIVE: 'false',
+      ENABLE_CODEX_KEEPALIVE: 'false',
     },
   });
   for (let i = 0; i < 30; i += 1) {

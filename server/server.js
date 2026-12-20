@@ -65,8 +65,11 @@ const { recordContextWindow, contextWindowFor } = require('./lib/context-windows
 const push = require('./lib/push');
 const fcm = require('./lib/fcm');
 const { notifyAll } = require('./lib/notify');
-const { startQuotaWatch } = require('./lib/quota-watch');
-const { startClaudeQuotaKeepalive } = require('./lib/quota-keepalive');
+const { createQuotaWatch } = require('./lib/quota-watch');
+const {
+  startClaudeQuotaKeepalive,
+  startCodexQuotaKeepalive,
+} = require('./lib/quota-keepalive');
 const { buildDiagnostics } = require('./lib/diagnostics');
 const { machineInfo } = require('./lib/machine-info');
 const { backendVersion, startBackendUpdate } = require('./lib/self-update');
@@ -165,6 +168,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 const ENABLE_QUOTA_WATCH = process.env.ENABLE_QUOTA_WATCH !== 'false';
 const ENABLE_CLAUDE_KEEPALIVE = process.env.ENABLE_CLAUDE_KEEPALIVE !== 'false';
+const ENABLE_CODEX_KEEPALIVE = process.env.ENABLE_CODEX_KEEPALIVE !== 'false';
 const WEB_BUILD_DIR = path.join(__dirname, '..', 'app', 'shell', 'build', 'web');
 // Setup writes RELAY_SERVE_WEB=0 when the host is installed without the Web client.
 const SERVE_WEB =
@@ -794,33 +798,41 @@ const server = app.listen(PORT, HOST, () => {
   } catch (err) {
     console.error(`Failed to reconcile scheduled messages: ${err.message}`);
   }
-  if (ENABLE_QUOTA_WATCH) {
-    startQuotaWatch({
-      name: 'app',
-      onReset: async (message, info) => {
-        sendEvent('quota_reset', {
-          message,
-          messageZh: info && info.messageZh,
-          info,
-          createdAt: new Date().toISOString(),
-        });
-        // Reach offline clients; SSE only covers open app sessions.
-        notifyAll({
-          message,
-          messageZh: info && info.messageZh,
-          category: 'quota',
-          // Matches the tag an open client uses for the event-stream copy, so a
-          // browser that shows both collapses them into one notification.
-          tag: 'quota',
-        });
-        processDueQuotaSchedules(info).catch((err) => {
-          console.error(`[quota:${info && info.key}] scheduled message runner failed: ${err.message}`);
-        });
-      },
+  const quotaWatch = ENABLE_QUOTA_WATCH && createQuotaWatch({
+    name: 'app',
+    onReset: async (message, info) => {
+      sendEvent('quota_reset', {
+        message,
+        messageZh: info && info.messageZh,
+        info,
+        createdAt: new Date().toISOString(),
+      });
+      // Reach offline clients; SSE only covers open app sessions.
+      notifyAll({
+        message,
+        messageZh: info && info.messageZh,
+        category: 'quota',
+        // Matches the tag an open client uses for the event-stream copy, so a
+        // browser that shows both collapses them into one notification.
+        tag: 'quota',
+      });
+      processDueQuotaSchedules(info).catch((err) => {
+        console.error(`[quota:${info && info.key}] scheduled message runner failed: ${err.message}`);
+      });
+    },
+  });
+  // The keepalive loops also take the readings the reset watch compares; a
+  // Claude usage read is free, so it can watch with the keepalive off. A Codex
+  // read is itself a request, so its loop runs only with its keepalive on.
+  const watch = (key) => quotaWatch && ((usage) => quotaWatch.observe(key, usage));
+  if (ENABLE_CLAUDE_KEEPALIVE || quotaWatch) {
+    startClaudeQuotaKeepalive({
+      prime: ENABLE_CLAUDE_KEEPALIVE ? undefined : null,
+      onUsage: watch('claude'),
     });
   }
-  if (ENABLE_CLAUDE_KEEPALIVE) {
-    startClaudeQuotaKeepalive();
+  if (ENABLE_CODEX_KEEPALIVE) {
+    startCodexQuotaKeepalive({ onUsage: watch('codex') });
   }
 });
 terminalManager.attachServer(server, browserManager.handleUpgrade);

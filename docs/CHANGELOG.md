@@ -2,6 +2,17 @@
 
 ## 0.2.3 - Unreleased
 
+### Changed
+
+- **Codex keepalive, no quota polling**: the backend no longer checks Claude
+  and Codex quota every five minutes (`QUOTA_POLL_MS` is gone). Each Codex
+  check is itself a small billed request, so the poll used quota all day. Codex
+  now has a keepalive like Claude's: one check shortly before and one just after
+  each reset, the second of which starts the next five-hour window. Reset
+  alerts and scheduled messages come from those same readings. Turn it off with
+  `ENABLE_CODEX_KEEPALIVE=false`; Codex reset alerts and scheduled messages
+  then stop too.
+
 ## 0.2.2 - 2026-11-24
 
 ### Fixed

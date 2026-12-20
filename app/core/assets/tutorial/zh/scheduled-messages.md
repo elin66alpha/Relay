@@ -22,10 +22,14 @@ keywords: 定时消息, 预约, schedule, 重置, 五小时, keepalive, 保活
 
 ## 依赖后端监视额度
 
-定时消息需要后端开启额度监视（`ENABLE_QUOTA_WATCH`，默认开启）。Cursor 和 Antigravity 的重置不会触发定时消息。
+定时消息需要后端开启额度监视（`ENABLE_QUOTA_WATCH`，默认开启），Codex 的定时消息还需要 Codex 保活（`ENABLE_CODEX_KEEPALIVE`，默认开启）。后端只在每次重置前不久和重置后各读一次额度，不再轮询。Cursor 和 Antigravity 的重置不会触发定时消息。
 
 ## Claude 保活
 
 Claude 的五小时窗口只在使用中才计时，空闲过期后接口不报告重置时间，App 只能显示未知。为了让窗口持续计时，后端默认在窗口空闲时发送一次极小的 Claude Code 请求（1 个输出 token），然后等到下一次重置之后。
 
 它按普通请求计费、会消耗少量额度。在 `server/.env` 设 `ENABLE_CLAUDE_KEEPALIVE=false` 可以关闭；`CLAUDE_KEEPALIVE_MODEL` 指定保活使用的模型。
+
+## Codex 保活
+
+查询 Codex 额度本身就是一次极小的请求，所以后端在每次 Codex 重置前不久和重置后各发一次；后一次会开启新的五小时窗口。它会消耗少量额度。设 `ENABLE_CODEX_KEEPALIVE=false` 关闭；关闭后 Codex 的重置提醒和定时消息也会停止。

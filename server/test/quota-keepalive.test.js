@@ -3,18 +3,46 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
-const { planKeepalive } = require('../lib/quota-keepalive');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const {
+  planKeepalive,
+  startCodexQuotaKeepalive,
+} = require('../lib/quota-keepalive');
+const { createQuotaWatch } = require('../lib/quota-watch');
 
 const NOW = Date.parse('2026-07-26T04:00:00.000Z');
 
-test('waits until just after the running window lapses', () => {
+test('wakes shortly before a running window lapses', () => {
   const plan = planKeepalive({
     usage: { resetsAt: '2026-07-26T06:00:00.000Z', stale: false },
     now: NOW,
     nextPrimeAllowedAt: 0,
   });
   assert.equal(plan.action, 'wait');
-  assert.equal(plan.waitMs, 2 * 60 * 60 * 1000 + 30_000);
+  assert.equal(plan.waitMs, 2 * 60 * 60 * 1000 - 120_000);
+});
+
+test('waits until just after the window lapses once close to it', () => {
+  const plan = planKeepalive({
+    usage: { resetsAt: '2026-07-26T04:02:00.000Z', stale: false },
+    now: NOW,
+    nextPrimeAllowedAt: 0,
+  });
+  assert.equal(plan.action, 'wait');
+  assert.equal(plan.waitMs, 120_000 + 30_000);
+});
+
+test('only re-reads slowly when the keepalive is off', () => {
+  const plan = planKeepalive({
+    usage: { resetsAt: null, stale: false },
+    now: NOW,
+    nextPrimeAllowedAt: 0,
+    canPrime: false,
+  });
+  assert.equal(plan.action, 'wait');
+  assert.equal(plan.waitMs, 900_000);
 });
 
 test('pings when the window is idle', () => {
@@ -62,4 +90,43 @@ test('clamps an implausibly distant reset to the maximum sleep', () => {
   });
   assert.equal(plan.action, 'wait');
   assert.equal(plan.waitMs, 6 * 60 * 60 * 1000);
+});
+
+test('reset watch reports a drop between two readings', async (t) => {
+  const name = `test-${process.pid}`;
+  const stateFile = path.join(__dirname, '..', `quota-state-${name}.json`);
+  t.after(() => fs.rmSync(stateFile, { force: true }));
+  t.mock.method(console, 'log', () => {});
+  const resets = [];
+  const watch = createQuotaWatch({
+    name,
+    onReset: async (message, info) => resets.push(info),
+  });
+  await watch.observe('codex', { utilization: 40, resetsAt: '2026-07-26T04:02:00.000Z' });
+  await watch.observe('codex', { utilization: 0, resetsAt: '2026-07-26T09:02:00.000Z' });
+  await watch.observe('codex', { utilization: 0, resetsAt: '2026-07-26T09:02:00.000Z' });
+  assert.equal(resets.length, 1);
+  assert.equal(resets[0].key, 'codex');
+  assert.equal(resets[0].prev, 40);
+});
+
+test('Codex keepalive feeds a running window to the watch without priming', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const seen = [];
+  let primes = 0;
+  const keepalive = startCodexQuotaKeepalive({
+    readUsage: async () => ({
+      utilization: 12,
+      resetsAt: new Date(Date.now() + 3_600_000).toISOString(),
+      stale: false,
+    }),
+    prime: async () => {
+      primes += 1;
+    },
+    onUsage: async (usage) => seen.push(usage.utilization),
+  });
+  await new Promise(setImmediate);
+  keepalive.stop();
+  assert.deepEqual(seen, [12]);
+  assert.equal(primes, 0);
 });

@@ -1,6 +1,11 @@
 'use strict';
 
-const { getClaudeUsage, invalidateUsageCache, primeClaudeSession } = require('./usage');
+const {
+  getClaudeUsage,
+  getCodexUsage,
+  invalidateUsageCache,
+  primeClaudeSession,
+} = require('./usage');
 
 // Restart the window a little after it lapses so the usage API has already
 // rolled over when we ping.
@@ -17,6 +22,9 @@ const ERROR_RETRY_MS = parseInt(
   process.env.CLAUDE_KEEPALIVE_ERROR_RETRY_MS || '900000',
   10,
 );
+// One read this long before the reset records how much of the window was used,
+// so the reset watch can report the drop without polling all window long.
+const PRE_RESET_MS = 120_000;
 const MIN_WAIT_MS = 15_000;
 const MAX_WAIT_MS = 6 * 60 * 60 * 1000;
 
@@ -26,17 +34,27 @@ function clampWait(ms) {
 }
 
 // Pure scheduling decision, split out so the loop stays trivially testable.
-// `usage` is the normalized { resetsAt, stale } view of Claude's five-hour block.
-function planKeepalive({ usage, now, nextPrimeAllowedAt }) {
+// `usage` is the normalized { resetsAt, stale } view of a five-hour block.
+// `canPrime` is false when the source's keepalive is off and only the reset
+// watch runs.
+function planKeepalive({ usage, now, nextPrimeAllowedAt, canPrime = true }) {
   const resetsAt = usage && usage.resetsAt ? Date.parse(usage.resetsAt) : NaN;
   if (Number.isFinite(resetsAt) && resetsAt > now) {
-    // Window is running: sleep until just after it lapses.
-    return { action: 'wait', waitMs: clampWait(resetsAt - now + GRACE_MS) };
+    // Window is running: wake once shortly before it lapses, then just after.
+    const untilReset = resetsAt - now;
+    if (untilReset > PRE_RESET_MS + MIN_WAIT_MS) {
+      return { action: 'wait', waitMs: clampWait(untilReset - PRE_RESET_MS) };
+    }
+    return { action: 'wait', waitMs: clampWait(untilReset + GRACE_MS) };
   }
   if (usage && usage.stale) {
     // A cached value whose source is unreachable says nothing about the live
     // window; re-read rather than send a turn the user did not ask for.
     return { action: 'wait', waitMs: clampWait(VERIFY_MS) };
+  }
+  if (!canPrime) {
+    // shortcut: with the keepalive off nothing signals a user-started window, so re-read slowly; push from the turn path if this matters.
+    return { action: 'wait', waitMs: clampWait(ERROR_RETRY_MS) };
   }
   if (now < nextPrimeAllowedAt) {
     return { action: 'wait', waitMs: clampWait(nextPrimeAllowedAt - now) };
@@ -44,19 +62,18 @@ function planKeepalive({ usage, now, nextPrimeAllowedAt }) {
   return { action: 'prime', waitMs: clampWait(VERIFY_MS) };
 }
 
-function readClaudeFiveHour(report) {
-  const block = (report && report.data && report.data.five_hour) || {};
-  return { resetsAt: block.resets_at || null, stale: !!(report && report.stale) };
+function fiveHourView(data, stale) {
+  const block = (data && data.five_hour) || {};
+  return {
+    utilization: block.utilization,
+    resetsAt: block.resets_at || null,
+    stale: !!stale,
+  };
 }
 
-// Keeps Claude Code's five-hour window cycling so the usage screen never has to
-// report "unknown". Codex learns its reset time from a separate minimal request;
-// neither provider request should be described as free of quota impact.
-function startClaudeQuotaKeepalive({
-  readUsage = async () => readClaudeFiveHour(await getClaudeUsage()),
-  prime = primeClaudeSession,
-  invalidate = () => invalidateUsageCache('claude'),
-} = {}) {
+// One loop per source: sleeps until its five-hour window lapses, restarts it
+// with `prime`, and hands every live reading to `onUsage` (the reset watch).
+function startQuotaKeepalive({ key, readUsage, prime, invalidate, onUsage }) {
   let timer = null;
   let stopped = false;
   let nextPrimeAllowedAt = 0;
@@ -70,6 +87,7 @@ function startClaudeQuotaKeepalive({
         usage,
         now: Date.now(),
         nextPrimeAllowedAt,
+        canPrime: !!prime,
       });
       waitMs = plan.waitMs;
       lastFailure = null;
@@ -78,13 +96,17 @@ function startClaudeQuotaKeepalive({
         const result = await prime();
         invalidate();
         console.log(
-          `[quota:claude] keepalive ping sent (HTTP ${result && result.status}); ` +
+          `[quota:${key}] keepalive ping sent (HTTP ${result && result.status}); ` +
             'five-hour window restarted',
         );
+      } else if (onUsage && !usage.stale) {
+        // An idle reading right before a ping would report "send a message to
+        // start the window"; the verify read after the ping reports instead.
+        await onUsage(usage);
       }
     } catch (err) {
       if (err.message !== lastFailure) {
-        console.warn(`[quota:claude] keepalive failed: ${err.message}`);
+        console.warn(`[quota:${key}] keepalive failed: ${err.message}`);
       }
       lastFailure = err.message;
       waitMs = ERROR_RETRY_MS;
@@ -95,8 +117,10 @@ function startClaudeQuotaKeepalive({
   }
 
   console.log(
-    '[quota:claude] five-hour keepalive started; a minimal request restarts the ' +
-      'window whenever it lapses',
+    prime
+      ? `[quota:${key}] five-hour keepalive started; a minimal request restarts ` +
+          'the window whenever it lapses'
+      : `[quota:${key}] five-hour reset watch started (keepalive off)`,
   );
   tick();
 
@@ -109,4 +133,41 @@ function startClaudeQuotaKeepalive({
   };
 }
 
-module.exports = { startClaudeQuotaKeepalive, planKeepalive };
+// Claude's usage read is free, so its keepalive sends a separate one-token turn.
+// `prime: null` keeps only the reset watch.
+function startClaudeQuotaKeepalive({
+  readUsage = async () => {
+    const report = await getClaudeUsage();
+    return fiveHourView(report.data, report.stale);
+  },
+  prime = primeClaudeSession,
+  invalidate = () => invalidateUsageCache('claude'),
+  onUsage,
+} = {}) {
+  return startQuotaKeepalive({ key: 'claude', readUsage, prime, invalidate, onUsage });
+}
+
+// Codex's usage read is itself a minimal Responses request, so the read at the
+// reset moment already opens the next window; prime only forces a fresh one
+// when that read returned no running window.
+function startCodexQuotaKeepalive({
+  readUsage = async () => {
+    const data = await getCodexUsage();
+    return fiveHourView(data, data.stale);
+  },
+  invalidate = () => invalidateUsageCache('codex'),
+  prime = async () => {
+    invalidate();
+    await getCodexUsage();
+    return { status: 200 };
+  },
+  onUsage,
+} = {}) {
+  return startQuotaKeepalive({ key: 'codex', readUsage, prime, invalidate, onUsage });
+}
+
+module.exports = {
+  startClaudeQuotaKeepalive,
+  startCodexQuotaKeepalive,
+  planKeepalive,
+};

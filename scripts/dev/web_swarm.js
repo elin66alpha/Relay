@@ -96,6 +96,7 @@ async function startPeerServer(peerToken) {
       RELAY_FS_ROOTS: ROOT,
       ENABLE_QUOTA_WATCH: 'false',
       ENABLE_CLAUDE_KEEPALIVE: 'false',
+      ENABLE_CODEX_KEEPALIVE: 'false',
     },
   });
   fs.closeSync(logFd);

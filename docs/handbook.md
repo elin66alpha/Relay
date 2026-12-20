@@ -662,9 +662,15 @@ whenever the window is idle, then sleeping until just after the new reset
 moment. It is enabled by default, is billed like an ordinary provider request,
 and can consume quota. Set `ENABLE_CLAUDE_KEEPALIVE=false` to turn it off and
 accept the unknown state; `CLAUDE_KEEPALIVE_MODEL` overrides the model used for
-the ping. Codex quota discovery likewise sends a minimal Responses request to
-obtain rate-limit headers and can consume quota. Both usage paths may refresh
-the host's OAuth access token.
+the ping. Codex quota discovery sends a minimal Responses request to obtain
+rate-limit headers and can consume quota, so the Codex keepalive is that same
+read, sent shortly before and just after each reset; the second one opens the
+next window. `ENABLE_CODEX_KEEPALIVE=false` stops it, and with it Codex reset
+alerts and scheduled messages. Neither loop polls between resets: the reset
+watch (`ENABLE_QUOTA_WATCH`) compares the reading before a reset with the one
+after it. With the Claude keepalive off, the Claude loop only re-reads its free
+usage endpoint every 15 minutes while no window runs. Both usage paths may
+refresh the host's OAuth access token.
 
 Notification delivery has three layers:
 
