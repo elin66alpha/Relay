@@ -51,7 +51,8 @@ if (tunnelMode !== 'none') {
       env_file: '.env',
       args: cloudflaredArgs,
       restart_delay: 5000,
-      max_restarts: 50,
+      // Never give up: at boot cloudflared exits at once until DNS/network is up.
+      max_restarts: Number.MAX_SAFE_INTEGER,
     },
   );
 }
