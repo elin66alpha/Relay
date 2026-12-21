@@ -105,13 +105,12 @@ access token in the CLI's credential file. Token values may therefore be sent to
 provider's OAuth and API endpoints, but neither Relay's API nor the app ever
 receives them.
 
-Quota reporting is not passive for every provider. Codex usage discovery sends
-a minimal Responses request to obtain quota headers; the enabled-by-default
-Codex keepalive sends it shortly before and just after each five-hour reset.
-The enabled-by-default Claude keepalive sends a one-output-token request when
-its five-hour window is idle. Either request can consume provider quota;
-disable them with `ENABLE_CODEX_KEEPALIVE=false` and
-`ENABLE_CLAUDE_KEEPALIVE=false` if that tradeoff is unwanted.
+Quota reads run no model, but the keepalives are not passive. When a
+five-hour window is idle, the enabled-by-default Claude keepalive sends a
+one-output-token request and the Codex keepalive sends one minimal Responses
+request. Either request can consume provider quota; disable them with
+`ENABLE_CLAUDE_KEEPALIVE=false` and `ENABLE_CODEX_KEEPALIVE=false` if that
+tradeoff is unwanted.
 
 ## SSH terminal
 

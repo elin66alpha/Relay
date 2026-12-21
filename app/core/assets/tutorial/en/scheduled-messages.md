@@ -32,4 +32,4 @@ It is billed like an ordinary request and uses a little quota. Set `ENABLE_CLAUD
 
 ## Codex keepalive
 
-Checking Codex quota is itself one minimal request, so the backend sends it shortly before and just after each Codex reset; the second one starts the next five-hour window. It uses a little quota. Set `ENABLE_CODEX_KEEPALIVE=false` to turn it off; Codex reset alerts and scheduled messages then stop too.
+Codex only keeps a five-hour window that has recorded usage; an idle account shows a fresh five hours every time you look. So when the window is idle the backend sends one minimal Codex request and waits for its full reply, which starts the window, then waits until just after the next reset. It uses a little quota. Set `ENABLE_CODEX_KEEPALIVE=false` to turn it off; Codex reset alerts and scheduled messages then stop too.

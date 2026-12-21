@@ -130,3 +130,26 @@ test('Codex keepalive feeds a running window to the watch without priming', asyn
   assert.deepEqual(seen, [12]);
   assert.equal(primes, 0);
 });
+
+test('keepalive doubles the gap after a ping that starts no window', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: NOW });
+  let primes = 0;
+  const keepalive = startCodexQuotaKeepalive({
+    readUsage: async () => ({ utilization: 0, resetsAt: null, stale: false }),
+    prime: async () => {
+      primes += 1;
+      return { status: 200 };
+    },
+    invalidate: () => {},
+  });
+  // Without the doubling this would ping at 0, 10, 20 and 30 minutes.
+  for (let s = 0; s < 31 * 60; s += 15) {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(15_000);
+  }
+  await new Promise(setImmediate);
+  keepalive.stop();
+  assert.equal(primes, 3);
+});

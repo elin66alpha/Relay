@@ -15,6 +15,7 @@ const {
   answerAgyInteraction,
   cancelAgyInvocation,
   markExpiredQuotas,
+  codexUsageFromWham,
 } = require('../lib/usage');
 
 const NOW = Date.parse('2026-06-19T12:00:00Z');
@@ -313,4 +314,55 @@ test('readAgyTrajectory prefers a cached port and answers or cancels interaction
     },
   });
   assert.equal(cancelled, true);
+});
+
+test('codexUsageFromWham reads a running window from /wham/usage', () => {
+  const usage = codexUsageFromWham({
+    plan_type: 'plus',
+    rate_limit: {
+      primary_window: {
+        used_percent: 19,
+        limit_window_seconds: 18000,
+        reset_after_seconds: 17559,
+        reset_at: 1797765439,
+      },
+      secondary_window: {
+        used_percent: 16,
+        limit_window_seconds: 604800,
+        reset_after_seconds: 575856,
+        reset_at: 1798323421,
+      },
+    },
+  });
+  assert.deepEqual(usage, {
+    plan: 'plus',
+    five_hour: { utilization: 19, resets_at: '2026-12-20T11:17:19.000Z' },
+    seven_day: { utilization: 16, resets_at: '2026-12-26T22:17:01.000Z' },
+  });
+});
+
+test('codexUsageFromWham treats a full, unstarted window as idle', () => {
+  // An idle account reports reset_at = now + the whole window on every read.
+  const usage = codexUsageFromWham({
+    plan_type: 'plus',
+    rate_limit: {
+      primary_window: {
+        used_percent: 0,
+        limit_window_seconds: 18000,
+        reset_after_seconds: 18000,
+        reset_at: 1797765439,
+      },
+      secondary_window: null,
+    },
+  });
+  assert.deepEqual(usage.five_hour, { utilization: 0, resets_at: null });
+  assert.deepEqual(usage.seven_day, { utilization: null, resets_at: null });
+});
+
+test('codexUsageFromWham tolerates a plan without rate limits', () => {
+  assert.deepEqual(codexUsageFromWham({ plan_type: 'pro', rate_limit: null }), {
+    plan: 'pro',
+    five_hour: { utilization: null, resets_at: null },
+    seven_day: { utilization: null, resets_at: null },
+  });
 });

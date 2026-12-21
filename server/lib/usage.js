@@ -29,6 +29,12 @@ const CLAUDE_CODE_SYSTEM_PROMPT =
 const CODEX_AUTH = path.join(os.homedir(), '.codex', 'auth.json');
 const CODEX_CONFIG = path.join(os.homedir(), '.codex', 'config.toml');
 const CODEX_URL = 'https://chatgpt.com/backend-api/codex/responses';
+const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
+// Socket idle timeout while the keepalive turn streams; it runs a model.
+const CODEX_PRIME_TIMEOUT_MS = 60_000;
+// An idle account reports reset_at = now + the whole window on every read; only
+// a window this many seconds old or more is treated as running.
+const CODEX_IDLE_SLACK_S = 10;
 const CODEX_TOKEN_URL = 'https://auth.openai.com/oauth/token';
 const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const CODEX_CACHE_MS = 60_000;
@@ -375,9 +381,8 @@ async function getClaudeUsage() {
 
 // Claude's five-hour window only exists while it is running: once it lapses the
 // usage API reports `resets_at: null` until the next real turn, which the app can
-// only show as "unknown". Codex avoids that because its quota probe *is* a live
-// request; Claude's is a plain read, so we send the equivalent minimal turn
-// ourselves to restart the window. One token on the configured keepalive model,
+// only show as "unknown". The usage read is free, so we send a minimal turn
+// ourselves to restart the window (primeCodexSession does the same for Codex). One token on the configured keepalive model,
 // using the same OAuth credential and Claude Code identity as the usage query.
 async function callClaudeMessages(token) {
   return httpJson('POST', CLAUDE_MESSAGES_URL, {
@@ -428,28 +433,6 @@ function invalidateUsageCache(key) {
   if (cache) cache.at = 0;
 }
 
-function httpHeadersOnly(url, headers, bodyStr) {
-  return new Promise((resolve, reject) => {
-    const opts = { method: 'POST', headers: { ...headers } };
-    opts.headers['Content-Type'] = 'application/json';
-    opts.headers['Content-Length'] = Buffer.byteLength(bodyStr);
-    const req = https.request(url, opts, (res) => {
-      const out = { status: res.statusCode, headers: res.headers };
-      res.destroy();
-      resolve(out);
-    });
-    attachTimeout(req, url);
-    req.on('error', reject);
-    req.write(bodyStr);
-    req.end();
-  });
-}
-
-function firstHeader(headers, key) {
-  const value = headers[key];
-  return Array.isArray(value) ? value[0] : value;
-}
-
 function readCodexModel() {
   try {
     const match = /^\s*model\s*=\s*"([^"]+)"/m.exec(
@@ -493,26 +476,72 @@ async function refreshCodexToken(auth) {
   return auth.tokens.access_token;
 }
 
-function callCodexUsage(token, accountId, body) {
-  return httpHeadersOnly(CODEX_URL, {
+function codexHeaders(token, accountId, accept) {
+  return {
     Authorization: `Bearer ${token}`,
     'chatgpt-account-id': accountId,
-    'OpenAI-Beta': 'responses=experimental',
     originator: 'codex_cli_rs',
     'User-Agent': 'codex_cli_rs/0.132.0',
-    Accept: 'text/event-stream',
-  }, body);
+    Accept: accept,
+  };
 }
 
-async function fetchCodexUsage() {
+// Runs one Codex backend request with the CLI's credentials, refreshing the
+// access token once on a 401.
+async function withCodexAuth(call) {
   const auth = JSON.parse(fs.readFileSync(CODEX_AUTH, 'utf-8'));
   let token = auth.tokens && auth.tokens.access_token;
   const accountId = (auth.tokens && auth.tokens.account_id) || '';
   if (!token) {
     throw new Error('Codex credentials were not found. Run codex login.');
   }
+  let res = await call(token, accountId);
+  if (res.status === 401) {
+    token = await refreshCodexToken(auth);
+    res = await call(token, accountId);
+  }
+  return res;
+}
 
-  const body = JSON.stringify({
+function codexWindow(window) {
+  if (!window) return { utilization: null, resets_at: null };
+  const length = Number(window.limit_window_seconds);
+  const left = Number(window.reset_after_seconds);
+  const resetAt = Number(window.reset_at);
+  const idle = Number.isFinite(length) && Number.isFinite(left) &&
+    length - left < CODEX_IDLE_SLACK_S;
+  return {
+    utilization: window.used_percent == null ? null : Number(window.used_percent),
+    resets_at: !idle && resetAt > 0 ? new Date(resetAt * 1000).toISOString() : null,
+  };
+}
+
+function codexUsageFromWham(body) {
+  const limits = (body && body.rate_limit) || {};
+  return {
+    plan: (body && body.plan_type) || 'Unknown',
+    five_hour: codexWindow(limits.primary_window),
+    seven_day: codexWindow(limits.secondary_window),
+  };
+}
+
+// The read-only endpoint the Codex CLI itself reads limits from; it runs no
+// model and spends no quota.
+async function fetchCodexUsage() {
+  const res = await withCodexAuth((token, accountId) =>
+    httpJson('GET', CODEX_USAGE_URL, codexHeaders(token, accountId, 'application/json')),
+  );
+  if (res.status !== 200 || !res.body) {
+    throw new UsageQueryError(`Codex usage query failed (HTTP ${res.status}).`, res.status);
+  }
+  return codexUsageFromWham(res.body);
+}
+
+// Codex only keeps a five-hour window that has recorded usage, so the keepalive
+// turn is read to the end; one dropped after its headers is cancelled and
+// leaves the account idle.
+async function primeCodexSession() {
+  const body = {
     model: readCodexModel(),
     instructions: 'You are a helper.',
     input: [
@@ -529,51 +558,22 @@ async function fetchCodexUsage() {
     stream: true,
     include: [],
     reasoning: { effort: 'low' },
-  });
-
-  let { status, headers } = await callCodexUsage(token, accountId, body);
-  if (status === 401) {
-    token = await refreshCodexToken(auth);
-    ({ status, headers } = await callCodexUsage(token, accountId, body));
-  }
-  const hasQuotaHeaders = Boolean(
-    firstHeader(headers, 'x-codex-primary-used-percent') ||
-      firstHeader(headers, 'x-codex-secondary-used-percent') ||
-      firstHeader(headers, 'x-codex-primary-reset-at') ||
-      firstHeader(headers, 'x-codex-secondary-reset-at'),
+  };
+  const res = await withCodexAuth((token, accountId) =>
+    httpJson('POST', CODEX_URL, {
+      ...codexHeaders(token, accountId, 'text/event-stream'),
+      'OpenAI-Beta': 'responses=experimental',
+    }, body, CODEX_PRIME_TIMEOUT_MS),
   );
-  if (status !== 200 && !hasQuotaHeaders) {
-    throw new UsageQueryError(`Codex usage query failed (HTTP ${status}).`, status);
+  // 429 means the quota is exhausted, which is itself a running window.
+  if (res.status === 429) return { status: res.status };
+  if (res.status !== 200 || !res.raw.includes('response.completed')) {
+    throw new UsageQueryError(
+      `Codex keepalive request failed (HTTP ${res.status}). ${res.raw.slice(0, 200)}`.trim(),
+      res.status,
+    );
   }
-
-  const num = (key) => {
-    const value = firstHeader(headers, key);
-    return value == null || value === '' ? null : Number(value);
-  };
-  const iso = (key) => {
-    const value = num(key);
-    return value ? new Date(value * 1000).toISOString() : null;
-  };
-  const activeLimit = String(firstHeader(headers, 'x-codex-active-limit') || '');
-  const primaryUsed = num('x-codex-primary-used-percent');
-  const secondaryUsed = num('x-codex-secondary-used-percent');
-  return {
-    plan: firstHeader(headers, 'x-codex-plan-type') || activeLimit || 'Unknown',
-    five_hour: {
-      utilization:
-        primaryUsed == null && status === 429 && (!activeLimit || activeLimit.includes('primary'))
-          ? 100
-          : primaryUsed,
-      resets_at: iso('x-codex-primary-reset-at'),
-    },
-    seven_day: {
-      utilization:
-        secondaryUsed == null && status === 429 && activeLimit.includes('secondary')
-          ? 100
-          : secondaryUsed,
-      resets_at: iso('x-codex-secondary-reset-at'),
-    },
-  };
+  return { status: res.status };
 }
 
 async function getCodexUsage() {
@@ -1226,5 +1226,7 @@ module.exports = {
   invalidateUsageCache,
   markExpiredQuotas,
   primeClaudeSession,
+  primeCodexSession,
+  codexUsageFromWham,
   buildUsageReport,
 };

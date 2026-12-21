@@ -662,11 +662,14 @@ whenever the window is idle, then sleeping until just after the new reset
 moment. It is enabled by default, is billed like an ordinary provider request,
 and can consume quota. Set `ENABLE_CLAUDE_KEEPALIVE=false` to turn it off and
 accept the unknown state; `CLAUDE_KEEPALIVE_MODEL` overrides the model used for
-the ping. Codex quota discovery sends a minimal Responses request to obtain
-rate-limit headers and can consume quota, so the Codex keepalive is that same
-read, sent shortly before and just after each reset; the second one opens the
-next window. `ENABLE_CODEX_KEEPALIVE=false` stops it, and with it Codex reset
-alerts and scheduled messages. Neither loop polls between resets: the reset
+the ping. Codex works the same way: its usage comes from the read-only
+`/backend-api/wham/usage` endpoint the Codex CLI uses, and an idle account
+reports a fresh five hours on every read, which Relay treats as unknown. The
+Codex keepalive then sends one minimal Responses request and reads it to the
+end, because Codex keeps only a window with recorded usage and a request
+dropped after its headers records none. `ENABLE_CODEX_KEEPALIVE=false` stops
+it, and with it Codex reset alerts and scheduled messages. A ping that leaves
+the window idle doubles the wait before the next one. Neither loop polls between resets: the reset
 watch (`ENABLE_QUOTA_WATCH`) compares the reading before a reset with the one
 after it. With the Claude keepalive off, the Claude loop only re-reads its free
 usage endpoint every 15 minutes while no window runs. Both usage paths may

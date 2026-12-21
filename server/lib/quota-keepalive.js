@@ -5,6 +5,7 @@ const {
   getCodexUsage,
   invalidateUsageCache,
   primeClaudeSession,
+  primeCodexSession,
 } = require('./usage');
 
 // Restart the window a little after it lapses so the usage API has already
@@ -77,6 +78,8 @@ function startQuotaKeepalive({ key, readUsage, prime, invalidate, onUsage }) {
   let timer = null;
   let stopped = false;
   let nextPrimeAllowedAt = 0;
+  // Pings since a window was last seen running; each one doubles the floor.
+  let idlePrimes = 0;
   let lastFailure = null;
 
   async function tick() {
@@ -91,8 +94,14 @@ function startQuotaKeepalive({ key, readUsage, prime, invalidate, onUsage }) {
       });
       waitMs = plan.waitMs;
       lastFailure = null;
+      if (usage.resetsAt && Date.parse(usage.resetsAt) > Date.now()) idlePrimes = 0;
       if (plan.action === 'prime') {
-        nextPrimeAllowedAt = Date.now() + MIN_PRIME_INTERVAL_MS;
+        if (idlePrimes > 0) {
+          console.warn(`[quota:${key}] the last keepalive ping did not start a window`);
+        }
+        nextPrimeAllowedAt =
+          Date.now() + Math.min(MAX_WAIT_MS, MIN_PRIME_INTERVAL_MS * 2 ** idlePrimes);
+        idlePrimes += 1;
         const result = await prime();
         invalidate();
         console.log(
@@ -147,20 +156,15 @@ function startClaudeQuotaKeepalive({
   return startQuotaKeepalive({ key: 'claude', readUsage, prime, invalidate, onUsage });
 }
 
-// Codex's usage read is itself a minimal Responses request, so the read at the
-// reset moment already opens the next window; prime only forces a fresh one
-// when that read returned no running window.
+// Codex works like Claude: a free usage read, and a minimal turn read to the
+// end when the window is idle.
 function startCodexQuotaKeepalive({
   readUsage = async () => {
     const data = await getCodexUsage();
     return fiveHourView(data, data.stale);
   },
+  prime = primeCodexSession,
   invalidate = () => invalidateUsageCache('codex'),
-  prime = async () => {
-    invalidate();
-    await getCodexUsage();
-    return { status: 200 };
-  },
   onUsage,
 } = {}) {
   return startQuotaKeepalive({ key: 'codex', readUsage, prime, invalidate, onUsage });

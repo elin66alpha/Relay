@@ -35,4 +35,4 @@ Codex 的沙箱会在每条命令返回时结束它的进程组，所以后台�
 
 ## 额度
 
-[额度查询](quota-usage.md)显示五小时和每周额度；可以设置[定时消息](scheduled-messages.md)。查询额度会发送一个极小的请求以获取限额信息，可能消耗少量额度；后端也会在每次重置前后发送它，让五小时窗口持续计时（见 [Codex 保活](scheduled-messages.md)）。更新 Codex 后模型目录会刷新。
+[额度查询](quota-usage.md)显示五小时和每周额度；可以设置[定时消息](scheduled-messages.md)。查询额度不消耗额度；五小时窗口空闲时后端会发送一个极小的请求，让窗口持续计时（见 [Codex 保活](scheduled-messages.md)）。更新 Codex 后模型目录会刷新。
