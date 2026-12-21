@@ -117,6 +117,11 @@ const FAST_MODES = {
   cursor: FAST_CHOICES,
 };
 
+// Ultracode is a Claude Code setting beside the effort level, not a level: with
+// it on, Claude plans multi-agent workflows for substantive tasks. The CLI
+// ignores it on a model without `xhigh`.
+const ULTRACODE_MODES = { claude: FAST_CHOICES };
+
 // Permission tiers. AGENT_DEFAULTS below picks the initial tier per agent. Codex
 // keeps approvals off on every tier, so the sandbox is the whole boundary:
 // Relay has no approval UI, so a prompt has no one to answer it.
@@ -244,7 +249,7 @@ const CLI = {
 // hangs).
 const AGENT_DEFAULTS = {
   agy: { permission: 'cautious' },
-  claude: { effort: 'high', permission: 'acceptEdits', fast: 'off' },
+  claude: { effort: 'high', permission: 'acceptEdits', fast: 'off', ultracode: 'off' },
   codex: { effort: 'medium', permission: 'workspace-write', fast: 'off' },
   // Non-interactive defaults that can actually do work; effort stays unset
   // (model-specific) and opencode's model default comes from the catalog.
@@ -469,6 +474,7 @@ function groupsFor(agentKey, settings) {
     effort: effortOptionsFor(agentKey, selectedModel),
     permission: permissionsFor(agentKey),
     fast: FAST_MODES[agentKey] || [],
+    ultracode: ULTRACODE_MODES[agentKey] || [],
     defaults,
     selectedModel,
   };
@@ -501,6 +507,7 @@ function describeAgent(agentKey) {
         ),
       permission: groups.permission.length > 0,
       fast: groups.fast.length > 0,
+      ultracode: groups.ultracode.length > 0,
     },
     model: groups.model.map(({ id, label, description, group }) => ({
       id,
@@ -513,6 +520,7 @@ function describeAgent(agentKey) {
     defaultEffortByModel,
     permission: strip(groups.permission),
     fast: strip(groups.fast),
+    ultracode: strip(groups.ultracode),
   };
 }
 
@@ -554,6 +562,8 @@ function normalizeSettings(agentKey, settings) {
   if (permission) out.permission = permission.id;
   const fast = pick(groups.fast, s.fast, groups.defaults.fast);
   if (fast) out.fast = fast.id;
+  const ultracode = pick(groups.ultracode, s.ultracode, groups.defaults.ultracode);
+  if (ultracode) out.ultracode = ultracode.id;
   return out;
 }
 
@@ -581,7 +591,15 @@ function claudeSdkOptions(settings) {
       options.allowDangerouslySkipPermissions = true;
     }
   }
-  options.settings = { fastMode: chosen.fast === 'on' };
+  const ultracode = chosen.ultracode === 'on';
+  options.settings = { fastMode: chosen.fast === 'on', ultracode };
+  if (ultracode) {
+    // Workflows are off by default on some plans (Pro), which disables Ultracode.
+    options.settings.enableWorkflows = true;
+    // This tier refuses to start a workflow, and Relay has no approval UI. The
+    // workflow's agents still run under the tier's own rules.
+    if (permissionMode === 'acceptEdits') options.allowedTools = ['Workflow'];
+  }
   return options;
 }
 

@@ -16,6 +16,7 @@ Install Claude Code on the backend host and sign in, then check that `claude` ca
 |---|---|
 | Model | main models first; older versions on the Legacy models page |
 | Effort | High by default |
+| Ultracode | off by default; a switch on the Effort page, see [Model, effort, permission and Fast mode](agent-controls.md) |
 | Permission | Bypass (skips every check), Auto-accept edits (default; other tools may block in non-interactive mode), Plan only (read-only) |
 | Fast mode | off by default |
 

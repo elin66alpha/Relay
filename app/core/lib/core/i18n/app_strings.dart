@@ -421,6 +421,10 @@ class AppStrings {
   String get agentFastMode => isZh ? '快速模式' : 'Fast mode';
   String get agentFastModeHint =>
       isZh ? '以更高用量或费用换取更快响应' : 'Faster responses with increased usage or cost';
+  String get agentUltracode => 'Ultracode';
+  String get agentUltracodeHint => isZh
+      ? '让 Claude 为较大的任务自动编排多个智能体，额度消耗明显更快。需要支持「极高」档的模型'
+      : 'Claude plans multi-agent workflows for larger tasks and uses quota much faster. Needs a model with Extra high effort';
   String get agentModelTitle => isZh ? '选择模型' : 'Select model';
   String get agentEffortTitle => isZh ? '思考能力' : 'Effort level';
   String get agentPermissionTitle => isZh ? '权限模式' : 'Permission mode';

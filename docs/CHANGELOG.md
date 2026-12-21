@@ -2,6 +2,15 @@
 
 ## 0.2.3 - Unreleased
 
+### Added
+
+- **Ultracode**: the Effort page for Claude Code has an Ultracode switch, off by
+  default and saved per session. With it on, Claude plans multi-agent workflows
+  for larger tasks at the chosen effort level; they run in the background and
+  answer as a background reply. It uses quota much faster. Needs Claude Code
+  2.1.284 or later and a model with Extra high effort. `relay_agent_settings` in
+  Relay MCP can set it too.
+
 ### Changed
 
 - **Codex keepalive, no quota polling**: Codex showed a fresh five-hour

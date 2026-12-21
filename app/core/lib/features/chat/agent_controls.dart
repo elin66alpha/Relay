@@ -5,12 +5,18 @@ import '../../core/i18n/app_strings.dart';
 import '../../core/widgets/chat_wallpaper.dart';
 import '../../core/models/agent_options.dart';
 
-/// Per-agent Model / Effort / Permission / Fast controls shown in the composer's
-/// "+" drawer. Capability-aware: only groups the agent supports are rendered
+/// Per-agent Model / Effort / Permission / Fast / Ultracode controls shown in the
+/// composer's "+" drawer. Capability-aware: only groups the agent supports are rendered
 /// for the current workdir+agent scope, so every device in that scope shares
 /// them.
 
 const List<String> _groupOrder = <String>['model', 'effort', 'permission'];
+
+/// The on/off control listed first on a group's page, where the agent has it.
+const Map<String, String> _switchGroups = <String, String>{
+  'model': 'fast',
+  'effort': 'ultracode',
+};
 
 /// Option catalogs describe what the installed CLI ships, not what the current
 /// scope selected, so one fetch serves every workdir on a machine. They are kept
@@ -234,7 +240,7 @@ class _AgentControlsButtonsState extends State<AgentControlsButtons> {
           catalog: catalog,
           current: current,
           modelId: modelId,
-          fastEnabled: settings['fast'] == 'on',
+          switchEnabled: settings.values[_switchGroups[group]] == 'on',
         ),
       ),
     );
@@ -498,7 +504,7 @@ class _AgentOptionPage extends StatefulWidget {
     required this.catalog,
     required this.current,
     required this.modelId,
-    required this.fastEnabled,
+    required this.switchEnabled,
     this.modelGroup,
   });
 
@@ -509,7 +515,9 @@ class _AgentOptionPage extends StatefulWidget {
   final AgentOptionsCatalog catalog;
   final String current;
   final String? modelId;
-  final bool fastEnabled;
+
+  /// Whether this page's switch ([_switchGroups]) is on.
+  final bool switchEnabled;
 
   /// The model group this page lists; null is the first page, which lists
   /// ungrouped models and links to each group at the bottom.
@@ -524,8 +532,8 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
   late String _current;
   String? _modelId;
   bool _saving = false;
-  bool _savingFast = false;
-  late bool _fastEnabled;
+  bool _savingSwitch = false;
+  late bool _switchEnabled;
 
   bool get _isModel => widget.group == 'model';
   bool get _isFirstModelPage => _isModel && widget.modelGroup == null;
@@ -534,7 +542,7 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
   void initState() {
     super.initState();
     _catalog = widget.catalog;
-    _fastEnabled = widget.fastEnabled;
+    _switchEnabled = widget.switchEnabled;
     _modelId = _catalog.resolveSelection('model', widget.modelId);
     _current = _catalog.resolveSelection(
           widget.group,
@@ -568,25 +576,25 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
     }
   }
 
-  Future<void> _toggleFast(bool enabled) async {
-    if (_savingFast || _saving) return;
-    setState(() => _savingFast = true);
+  Future<void> _toggleSwitch(String group, bool enabled) async {
+    if (_savingSwitch || _saving) return;
+    setState(() => _savingSwitch = true);
     try {
       await widget.backend.updateAgentSetting(
         widget.agentKey,
-        'fast',
+        group,
         enabled ? 'on' : 'off',
         sessionId: widget.sessionId,
       );
       if (!mounted) return;
-      setState(() => _fastEnabled = enabled);
+      setState(() => _switchEnabled = enabled);
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(context.l10n.agentSettingSaveFailed(err))),
       );
     } finally {
-      if (mounted) setState(() => _savingFast = false);
+      if (mounted) setState(() => _savingSwitch = false);
     }
   }
 
@@ -601,7 +609,7 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
           catalog: _catalog,
           current: _current,
           modelId: _modelId,
-          fastEnabled: _fastEnabled,
+          switchEnabled: _switchEnabled,
           modelGroup: modelGroup,
         ),
       ),
@@ -668,7 +676,12 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
             .where((AgentOption option) => option.group == widget.modelGroup)
             .toList()
         : all;
-    final bool showFast = _isFirstModelPage && _catalog.supportsGroup('fast');
+    final String? candidate =
+        widget.modelGroup == null ? _switchGroups[widget.group] : null;
+    final String? switchGroup =
+        candidate != null && _catalog.supportsGroup(candidate)
+            ? candidate
+            : null;
 
     return Scaffold(
       appBar: AppBar(
@@ -681,24 +694,30 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
       bottomNavigationBar: _modelGroupLinks(l10n, all),
       body: SafeArea(
         child: ListView.separated(
-          itemCount: options.length + (showFast ? 1 : 0),
+          itemCount: options.length + (switchGroup == null ? 0 : 1),
           separatorBuilder: (BuildContext context, int index) =>
               Divider(height: 1, color: colors.outlineVariant),
           itemBuilder: (BuildContext ctx, int index) {
-            if (showFast && index == 0) {
+            if (switchGroup != null && index == 0) {
+              final bool isFast = switchGroup == 'fast';
               return SwitchListTile(
                 contentPadding: const EdgeInsets.symmetric(
                   horizontal: 20,
                   vertical: 4,
                 ),
-                secondary: const Icon(Icons.bolt_rounded),
-                title: Text(l10n.agentFastMode),
-                subtitle: Text(l10n.agentFastModeHint),
-                value: _fastEnabled,
-                onChanged: _savingFast || _saving ? null : _toggleFast,
+                secondary:
+                    Icon(isFast ? Icons.bolt_rounded : Icons.hub_outlined),
+                title: Text(isFast ? l10n.agentFastMode : l10n.agentUltracode),
+                subtitle: Text(
+                  isFast ? l10n.agentFastModeHint : l10n.agentUltracodeHint,
+                ),
+                value: _switchEnabled,
+                onChanged: _savingSwitch || _saving
+                    ? null
+                    : (bool enabled) => _toggleSwitch(switchGroup, enabled),
               );
             }
-            final int optionIndex = index - (showFast ? 1 : 0);
+            final int optionIndex = index - (switchGroup == null ? 0 : 1);
             final AgentOption option = options[optionIndex];
             final bool selected = option.id == _current;
             return ListTile(

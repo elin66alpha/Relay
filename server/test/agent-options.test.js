@@ -134,7 +134,7 @@ test('acpSessionOptions translates a pinned hermes model id to ACP form', () => 
 test('normalizeSettings keeps valid ids and repairs invalid ones to defaults', () => {
   assert.deepEqual(
     normalizeSettings('claude', { model: 'bogus', effort: 'low', permission: 'plan' }),
-    { model: 'claude-opus-4-8', effort: 'low', permission: 'plan', fast: 'off' },
+    { model: 'claude-opus-4-8', effort: 'low', permission: 'plan', fast: 'off', ultracode: 'off' },
   );
 });
 
@@ -160,8 +160,9 @@ test('describeAgent advertises supported groups', () => {
     effort: true,
     permission: true,
     fast: true,
+    ultracode: true,
   });
-  for (const group of ['model', 'effort', 'permission', 'fast']) {
+  for (const group of ['model', 'effort', 'permission', 'fast', 'ultracode']) {
     for (const option of claude[group]) {
       assert.ok(typeof option.id === 'string' && option.id.length > 0);
     }
@@ -173,6 +174,7 @@ test('describeAgent advertises supported groups', () => {
     effort: false,
     permission: true,
     fast: false,
+    ultracode: false,
   });
 });
 
@@ -182,6 +184,22 @@ test('fast mode is explicit and limited to Claude Code and Codex', () => {
   assert.equal(codexSessionOptions({ fast: 'on' }).serviceTier, 'fast');
   assert.equal(codexSessionOptions({ fast: 'off' }).serviceTier, 'default');
   assert.equal(normalizeSettings('opencode', { fast: 'on' }).fast, undefined);
+});
+
+test('Ultracode turns workflows on and lets only the accept-edits tier start one', () => {
+  const off = claudeSdkOptions({});
+  assert.deepEqual(off.settings, { fastMode: false, ultracode: false });
+  assert.equal(off.allowedTools, undefined);
+
+  // It sits beside the effort level instead of replacing it.
+  const on = claudeSdkOptions({ ultracode: 'on', effort: 'low' });
+  assert.equal(on.effort, 'low');
+  assert.deepEqual(on.settings, { fastMode: false, ultracode: true, enableWorkflows: true });
+  assert.deepEqual(on.allowedTools, ['Workflow']);
+
+  // Plan stays read-only: nothing is approved ahead for it.
+  assert.equal(claudeSdkOptions({ ultracode: 'on', permission: 'plan' }).allowedTools, undefined);
+  assert.equal(normalizeSettings('codex', { ultracode: 'on' }).ultracode, undefined);
 });
 
 test('an isolated install offers no tier that approves everything or runs unsandboxed', () => {

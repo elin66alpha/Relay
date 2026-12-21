@@ -197,12 +197,46 @@ void main() {
     expect(backend.lastUpdatedOption, 'on');
     expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
   });
+
+  testWidgets('Ultracode is a switch on the effort page that keeps the level', (
+    WidgetTester tester,
+  ) async {
+    final _OptionsBackendClient backend =
+        _OptionsBackendClient(supportsUltracode: true);
+    await pumpControls(tester, backend);
+
+    await tester.tap(find.text('Effort'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
+
+    expect(backend.lastUpdatedGroup, 'ultracode');
+    expect(backend.lastUpdatedOption, 'on');
+    expect(backend.settingUpdates, 1);
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+    expect(find.byIcon(Icons.radio_button_checked_rounded), findsOneWidget);
+  });
+
+  testWidgets('a backend without Ultracode shows no switch for it', (
+    WidgetTester tester,
+  ) async {
+    await pumpControls(tester, _OptionsBackendClient());
+
+    await tester.tap(find.text('Effort'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Switch), findsNothing);
+  });
 }
 
 class _OptionsBackendClient extends BackendClient {
-  _OptionsBackendClient({this.updateSucceeds = true});
+  _OptionsBackendClient({
+    this.updateSucceeds = true,
+    this.supportsUltracode = false,
+  });
 
   final bool updateSucceeds;
+  final bool supportsUltracode;
   bool updated = false;
   int optionsFetches = 0;
   int settingsFetches = 0;
@@ -220,6 +254,7 @@ class _OptionsBackendClient extends BackendClient {
           'effort': true,
           'permission': false,
           'fast': true,
+          if (supportsUltracode) 'ultracode': true,
         },
         'model': <Object?>[
           <String, Object?>{'id': 'gpt-new', 'label': 'GPT New'},

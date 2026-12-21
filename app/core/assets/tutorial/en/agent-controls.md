@@ -3,7 +3,7 @@ title: Model, effort, permission and Fast mode
 category: Chat
 order: 330
 summary: Each session's model, reasoning effort, permission tier and Fast mode, and how agents differ.
-keywords: model, effort, reasoning, permission, fast mode, legacy models, payment
+keywords: model, effort, reasoning, ultracode, workflow, permission, fast mode, legacy models, payment
 ---
 
 Tap the **+** left of the composer. The first row holds the controls the current agent supports; each opens a selection page.
@@ -24,6 +24,15 @@ OpenCode lists the models OpenCode offers on the host, including providers you c
 ## Effort
 
 From low to high the levels can be None, Minimal, Low, Medium, High, Extra high, Max and Ultra. Which ones appear depends on the agent and model; for Codex, Cursor and Antigravity they change with the model.
+
+### Ultracode
+
+The Effort page for Claude Code starts with an **Ultracode** switch, off by default. It is not a level: with it on, at whichever level you chose, Claude decides when a task is large enough and plans a workflow of several agents for it. The workflow runs in the background and its result arrives as a [background reply](claude-code.md).
+
+- It uses quota much faster. Turn it off again for routine work.
+- It needs Claude Code 2.1.284 or later and a model with the Extra high level; on other models it has no effect.
+- With Auto-accept edits, Relay approves the start of a workflow for you; its agents still follow that tier. Under Plan only, workflows do not start.
+- Swarm members run without it.
 
 ## Permission
 

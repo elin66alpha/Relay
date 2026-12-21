@@ -161,10 +161,10 @@ test('relay_workdir set switches the workdir sent with later calls', async (t) =
   const result = await backend.call('relay_workdir', { action: 'set', path: '/p', create: true });
   assert.equal(result.dir, '/p/canonical');
   assert.equal(backend.state.workdir, '/p/canonical');
-  await backend.call('relay_agent_settings', { action: 'set', agent: 'codex', effort: 'high', model: 'gpt' });
+  await backend.call('relay_agent_settings', { action: 'set', agent: 'claude', effort: 'high', model: 'opus', ultracode: 'on' });
   const settings = backend.requests.at(-1);
   assert.equal(settings.headers['x-workdir'], '/p/canonical');
-  assert.deepEqual(settings.body, { agent: 'codex', effort: 'high', model: 'gpt' });
+  assert.deepEqual(settings.body, { agent: 'claude', effort: 'high', model: 'opus', ultracode: 'on' });
 });
 
 test('relay_files reads text in pages, reports binary, and writes by directory and name', async (t) => {

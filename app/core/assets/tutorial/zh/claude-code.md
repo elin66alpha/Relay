@@ -16,6 +16,7 @@ keywords: claude, anthropic, claude code, oauth, keepalive, 保活, compact
 |---|---|
 | 模型 | 主模型在第一页，旧版本在「旧版模型」页 |
 | 思考强度 | 默认「高」 |
+| Ultracode | 默认关闭；思考页上的开关，见[模型、思考强度、权限与快速模式](agent-controls.md) |
 | 权限 | 完全自动（跳过所有检查）、自动接受编辑（默认；其他工具在非交互模式下可能被拦）、仅规划（只读） |
 | 快速模式 | 默认关闭 |
 

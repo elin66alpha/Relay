@@ -258,6 +258,13 @@ architecture change (see Changes).
   Claude receives a `fastMode` settings override; Codex receives an explicit
   `serviceTier` of `fast` or `default` on every turn; Cursor receives `fast`
   `true` or `false` for every model that has the option.
+- Ultracode is a separate on/off control for Claude Code, not an effort level,
+  and defaults off. On, `claudeSdkOptions` sends `ultracode` with
+  `enableWorkflows` (workflows are off by default on Pro) and, on the
+  `acceptEdits` tier only, pre-approves the `Workflow` tool, because that tier
+  refuses it and Relay has no approval UI. `groups.js` drops it from Swarm
+  members: a workflow answers in a background turn, which a Swarm does not
+  receive.
 - Codex models and model-specific reasoning levels come from structured CLI
   metadata, with bundled/cache/static fallbacks. Do not reintroduce binary
   string scanning for Codex model ids, because it can mistake a model-name
@@ -485,7 +492,7 @@ architecture change (see Changes).
 | Session rename (every session except Main) | routes/sessions, chat-sessions, features/chat drawer | active |
 | Always-on sessions (up to 3 solo-chat sessions per backend in memory; exempt from idle close, LRU eviction, and per-pool caps; chat header pin toggle and Home list with jump-to-session and unpin; hidden against older backends returning 404) | always-on-sessions, session-slots, agents, routes/sessions, core/models/always_on_session, core/backend, features/chat | active |
 | Message Copy (all settled replies) and Edit (user messages: text back into the composer, nothing rewritten) | features/chat | active |
-| Per-session agent controls (model/effort/permission/fast) | agent-options, agent-settings, chat/agent_controls | active |
+| Per-session agent controls (model/effort/permission/fast, and Ultracode for Claude Code) | agent-options, agent-settings, chat/agent_controls | active |
 | Model picker second page (bottom link): Cursor models outside its plan (`paid`), Claude/Codex models a newer one replaced (`legacy`); Swarms list first-page models only | agent-options, chat/agent_controls, chat/swarm_form_dialog | active |
 | Live OpenCode models (`opencode models`: free models plus providers configured on the host) and a Hermes model page showing the host's configured model | agents (refreshAgentModels), model-discovery, agent-options | active |
 | Cursor agent over ACP (design under Invariants, "Agents and controls") | agents, acp-session-pool, stdio-agent-pool, agent-options, agent-status, model-discovery, usage, routes/meta, cli_agent, chat/agent_controls, chat/context_meter | active |
@@ -605,6 +612,7 @@ navigation on 2026-11-09.
 - Deleting a Cursor session in the drawer removes its directory under `server/cursor-config/acp-sessions/`.
 - (Backend host) With invalid JSON in `server/chat-history.json`, start the backend: chat history is empty, the backend log has a `[history]` warning, and `server/chat-history.json.corrupt-<time>` holds the original bytes.
 - Model page: a model with `group` `legacy` (Claude Code, Codex) or `paid` (Cursor) in `GET /api/agent-options?agent=<key>` is listed only behind the bottom link, whose label shows how many there are; every other model is on the first page. Choosing a model on the second page saves it and returns to chat; reopening shows "Current: <model>" under the link. A Swarm member's model dropdown lists only first-page models.
+- Claude Code's Effort page starts with an Ultracode switch, off by default; other agents' pages have none. Turn it on with a model that has Extra high, permission Auto-accept edits, and ask for a workflow of two tiny agents: the turn ends, then a background reply brings the result. Reopening the page shows the switch still on.
 - Within a minute of backend start, OpenCode's model page lists exactly the ids `opencode models` prints on the host, each as model name over provider; a provider added to the host's OpenCode config appears after the next picker open more than ten minutes later, or after Update CLI.
 - Hermes shows a Model entry; its page lists one choice, the name `hermes config get model.default` prints, with the provider under it.
 - `GET /api/agents` lists keys in order `claude`, `codex`, `cursor`, `opencode`, `agy`, `hermes`. Cursor is usable only when the `agent` binary is installed and the host auth file has both tokens, or `CURSOR_API_KEY` is set. The response does not contain the token.
@@ -653,7 +661,7 @@ one summary line.
 ## Review
 
 Last review: 2026-10-29
-Features since last review: 5
+Features since last review: 6
 Last result: Intent OK, Structure OK, Entropy OK, Test value Problem, Documentation OK, Operability OK, Evolution OK, Performance OK; 3 open findings (no test checks that Cursor's process starts with Relay's CURSOR_CONFIG_DIR; history.js background writes never recover after one failed write; json-store overwrites a file it cannot load).
 
 ## Deviations

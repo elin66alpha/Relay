@@ -1020,7 +1020,7 @@ class BackendClient {
         .toList(growable: false);
   }
 
-  /// Catalog of selectable model/effort/permission/fast options for an agent.
+  /// Catalog of selectable model/effort/permission/fast/ultracode options for an agent.
   Future<AgentOptionsCatalog> fetchAgentOptions(String agentKey) async {
     final Object? decoded = await _requestJson(
       'GET',
@@ -1032,7 +1032,7 @@ class BackendClient {
     return AgentOptionsCatalog.fromJson(decoded.cast<String, Object?>());
   }
 
-  /// Current model/effort/permission/fast selection for one session (Main's
+  /// Current model/effort/permission/fast/ultracode selection for one session (Main's
   /// when [sessionId] is null).
   Future<AgentSettings> fetchAgentSettings(
     String agentKey, {

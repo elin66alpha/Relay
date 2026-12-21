@@ -153,7 +153,7 @@ function createTools({ getClient, state, machineName }) {
     },
     {
       name: 'relay_agent_options',
-      description: 'Selectable models, reasoning efforts, permission tiers and fast mode for one agent, plus its CLI version.',
+      description: 'Selectable models, reasoning efforts, permission tiers, fast mode and Ultracode (Claude Code multi-agent workflows) for one agent, plus its CLI version.',
       inputSchema: schema({ agent: AGENT }, ['agent']),
       async handler(args) {
         const agent = required(args, 'agent');
@@ -166,7 +166,7 @@ function createTools({ getClient, state, machineName }) {
     },
     {
       name: 'relay_agent_settings',
-      description: 'Get or set the model, effort, permission and fast selection of one chat session. Ids come from relay_agent_options; only the groups you pass change.',
+      description: 'Get or set the model, effort, permission, fast and ultracode selection of one chat session. Ids come from relay_agent_options; only the groups you pass change.',
       inputSchema: schema({
         action: { type: 'string', enum: ['get', 'set'] },
         agent: AGENT,
@@ -175,6 +175,7 @@ function createTools({ getClient, state, machineName }) {
         effort: { type: 'string' },
         permission: { type: 'string' },
         fast: { type: 'string' },
+        ultracode: { type: 'string' },
       }, ['action', 'agent']),
       async handler(args) {
         const agent = required(args, 'agent');
@@ -182,7 +183,7 @@ function createTools({ getClient, state, machineName }) {
           return relay().json('/api/agent-settings', { query: { agent, sessionId: args.sessionId } });
         }
         const body = { agent, sessionId: args.sessionId };
-        for (const group of ['model', 'effort', 'permission', 'fast']) {
+        for (const group of ['model', 'effort', 'permission', 'fast', 'ultracode']) {
           if (typeof args[group] === 'string') body[group] = args[group];
         }
         return relay().json('/api/agent-settings', { method: 'POST', body });

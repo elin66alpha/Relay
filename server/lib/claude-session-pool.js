@@ -523,7 +523,7 @@ function createClaudeSessionPool(options = {}) {
         entry.cwd !== request.cwd ||
         entry.optionsKey !== request.optionsKey)
     ) {
-      // Model / effort / permission / fast-mode changes are fixed at spawn
+      // Model / effort / permission / fast / Ultracode changes are fixed at spawn
       // time, so a settings change restarts the process and resumes into the
       // same conversation. The user sees continuity; the flags are re-applied.
       await closeEntry(entry);

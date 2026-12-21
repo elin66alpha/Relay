@@ -98,7 +98,7 @@ const cases = [
     options: {
       sdkOptions: {
         model: 'claude-sonnet-4-6', effort: 'low', permissionMode: 'plan',
-        settings: { fastMode: true },
+        settings: { fastMode: true, ultracode: false },
       },
     },
     messages: [

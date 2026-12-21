@@ -1,6 +1,6 @@
 'use strict';
 
-// Per-session Model / Effort / Permission / Fast selections, persisted to disk
+// Per-session Model / Effort / Permission / Fast / Ultracode selections, persisted to disk
 // so every device viewing the same session sees the same choice. The store maps
 // a session scope key to its supported selections. Main's scope key is the
 // `workdir + agent` context key, so a session with no entry of its own falls

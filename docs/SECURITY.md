@@ -243,7 +243,7 @@ forward to the bound tailnet IP and backend port.
 ## What Relay does not do
 
 - It does not sandbox Claude Code, Codex, OpenCode, or Hermes.
-- It cannot stop an enabled fast mode or high-permission agent from consuming
+- It cannot stop an enabled fast mode, Ultracode or high-permission agent from consuming
   provider quota or changing files within its effective access.
 - It cannot protect an already compromised backend host or browser profile.
 - It cannot make a public plaintext HTTP connection safe.

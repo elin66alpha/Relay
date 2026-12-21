@@ -1,5 +1,5 @@
-// Client models for the per-agent Model / Effort / Permission / Fast controls exposed
-// in the chat composer's "+" drawer. Mirrors the backend `/api/agent-options`
+// Client models for the per-agent Model / Effort / Permission / Fast / Ultracode
+// controls exposed in the chat composer's "+" drawer. Mirrors the backend `/api/agent-options`
 // catalog and `/api/agent-settings` selection (server/lib/agent-options.js).
 
 /// One selectable value within a control group (a model, an effort level, or a
@@ -34,8 +34,8 @@ class AgentOption {
   }
 }
 
-/// The selectable control groups. Fast mode is advertised through [supports]
-/// and rendered as a switch; the three list-based groups are parsed below.
+/// The selectable control groups. Fast mode and Ultracode are advertised through
+/// [supports] and rendered as switches; the three list-based groups are parsed below.
 class AgentOptionsCatalog {
   const AgentOptionsCatalog({
     required this.agent,

@@ -197,7 +197,7 @@ module.exports = function createMetaRouter(ctx) {
     return version;
   }
 
-  // Catalog of selectable model/effort/permission/fast options for one agent. Model
+  // Catalog of selectable model/effort/permission/fast/ultracode options for one agent. Model
   // and effort choices can be discovered from the installed CLI, so no workdir
   // is needed but the result may change after a CLI update.
   router.get('/api/agent-options', (req, res) => {
@@ -222,7 +222,7 @@ module.exports = function createMetaRouter(ctx) {
     });
   }
 
-  // Current model/effort/permission/fast selection for one session (shared by
+  // Current model/effort/permission/fast/ultracode selection for one session (shared by
   // every device viewing it).
   router.get('/api/agent-settings', (req, res) => {
     const scope = settingsScope(req, res, {
@@ -251,7 +251,7 @@ module.exports = function createMetaRouter(ctx) {
     if (!scope) return;
     const { agent, workdir, contextKey, scopeKey } = scope;
     const partial = {};
-    for (const group of ['model', 'effort', 'permission', 'fast']) {
+    for (const group of ['model', 'effort', 'permission', 'fast', 'ultracode']) {
       if (typeof body[group] === 'string') partial[group] = body[group];
     }
     const settings = setSettings(agent.key, scopeKey, partial, contextKey);

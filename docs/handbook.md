@@ -294,7 +294,7 @@ Tools (each returns JSON text; long text is paged with `offset`/`maxChars`):
 | Tool | Does |
 |---|---|
 | `relay_status` | backend status, this connection's workdir, agents with installed/authed/usable |
-| `relay_agent_options`, `relay_agent_settings`, `relay_agent_update` | model, effort, permission and fast choices; get/set them per session; update a CLI |
+| `relay_agent_options`, `relay_agent_settings`, `relay_agent_update` | model, effort, permission, fast and Ultracode choices; get/set them per session; update a CLI |
 | `relay_chat`, `relay_task`, `relay_cancel` | send to an agent; poll a turn's status, progress lines and reply; stop it |
 | `relay_history` | newest messages, one message paged, search, Markdown export |
 | `relay_sessions` | list, create, activate, rename, delete, clear |
@@ -416,7 +416,7 @@ then uses two related scopes:
 | State | Scope |
 |---|---|
 | Named conversation, history, running turn, native CLI resume id | `workdir + agent + sessionId` |
-| Model, effort, permission, fast mode | `workdir + agent + sessionId` |
+| Model, effort, permission, fast mode, Ultracode | `workdir + agent + sessionId` |
 | Swarm list | workspace in `X-Workdir` |
 | Swarm transcript and member sessions | Swarm id plus its chosen work tree |
 
@@ -477,6 +477,17 @@ the solo-chat composer. Relay sends an explicit Claude `fastMode` setting,
 Codex `serviceTier`, or Cursor `fast` option on every turn. Availability still depends on
 the selected model, CLI version, account, and provider. Swarm storage can retain
 the field, but the current Swarm form exposes only model, effort, and permission.
+
+Ultracode is a Claude Code switch on the Effort page, off by default. It is a
+Claude Code setting, not an effort level: with it on, Claude plans multi-agent
+workflows for substantive tasks at the chosen level, which uses quota much
+faster. Relay sends the `ultracode` setting on every start. When it is on, Relay
+also sends `enableWorkflows`, because workflows are off by default on Pro, and
+under Auto-accept edits it approves the `Workflow` tool, which that tier
+otherwise refuses in SDK sessions. Plan approves nothing. It needs Claude Code
+2.1.284 or later and a model with `xhigh`; the CLI ignores it on other models.
+Swarm members always run with it off, because a workflow answers in a background
+turn, which a Swarm does not receive.
 
 Claude settings are fixed for the life of its per-conversation SDK process, so
 a change restarts that process and resumes the same conversation. OpenCode

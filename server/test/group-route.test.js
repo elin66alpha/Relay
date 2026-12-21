@@ -400,16 +400,18 @@ test('a message naming no one goes to the last speaker, and is refused before an
 test('a swarm runs in its chosen work tree with each member its configured settings', async () => {
   const workTree = '/tmp/group-int-tree';
   const claudeConfig = { permission: 'plan' };
+  const { ultracode, ...pinned } = normalizeSettings('claude', claudeConfig);
   const created = await (await api('POST', '/api/groups', {
     name: 'Tree',
     members: ['claude'],
     workdir: workTree,
-    configs: { claude: claudeConfig },
+    configs: { claude: { ...claudeConfig, ultracode: 'on' } },
   })).json();
   const group = created.group;
-  // The work tree and per-member config round-trip in the payload.
+  // The work tree and per-member config round-trip in the payload, without
+  // Ultracode: a swarm cannot receive its workflows' replies.
   assert.equal(group.workdir, workTree);
-  assert.deepEqual(group.memberConfigs.claude, normalizeSettings('claude', claudeConfig));
+  assert.deepEqual(group.memberConfigs.claude, pinned);
 
   const before = runCalls.length;
   const round = await (await api('POST', '/api/group/chat', {
@@ -424,7 +426,8 @@ test('a swarm runs in its chosen work tree with each member its configured setti
   // configured settings rather than its solo-chat defaults.
   assert.equal(call.workdir, workTree);
   assert.match(call.sessionKey, new RegExp(`^${workTree}\\x00claude\\x00`));
-  assert.deepEqual(call.settings, normalizeSettings('claude', claudeConfig));
+  assert.deepEqual(call.settings, { ...pinned, ultracode });
+  assert.equal(ultracode, 'off');
 });
 
 test('unknown group and empty members are rejected', async () => {

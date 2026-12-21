@@ -251,6 +251,7 @@ class DemoHttpClient extends http.BaseClient {
           'effort',
           'permission',
           'fast',
+          'ultracode',
         ]) {
           final Object? value = body[group];
           if (value is String && value.trim().isNotEmpty) {
@@ -946,6 +947,7 @@ class DemoHttpClient extends http.BaseClient {
       'effort': 'high',
       'permission': 'acceptEdits',
       'fast': 'off',
+      'ultracode': 'off',
     };
   }
 
@@ -1015,12 +1017,14 @@ class DemoHttpClient extends http.BaseClient {
           'effort': 'high',
           'permission': 'acceptEdits',
           'fast': 'off',
+          'ultracode': 'off',
         },
         'supports': <String, bool>{
           'model': true,
           'effort': true,
           'permission': true,
           'fast': true,
+          'ultracode': true,
         },
         'model': <Map<String, Object?>>[
           <String, Object?>{'id': 'claude-opus-4-8', 'label': 'Opus 4.8'},
