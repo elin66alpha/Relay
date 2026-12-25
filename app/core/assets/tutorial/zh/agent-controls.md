@@ -19,7 +19,7 @@ keywords: 模型, model, 思考, effort, 推理, ultracode, 工作流, 权限, p
 - **旧版模型**（Claude Code、Codex）：较旧的版本，仍可选择。
 - **需要支付方式的模型**（Cursor）：Cursor 套餐包含用量之外的模型（Auto、Grok、Composer 以外），从第一次请求起就扣预付费用量。
 
-OpenCode 列出主机上 OpenCode 提供的模型，包括你在那里配置的 provider；Hermes 只显示主机上配置的那一个模型。可选模型由主机上的 CLI 决定，更新 CLI 后会刷新。
+OpenCode 列出主机上 OpenCode 提供的模型，包括你在那里配置的 provider；Hermes 只显示主机上配置的那一个模型。可选模型和每个模型的思考档位由主机上的 CLI 决定，更新 CLI 后会刷新。
 
 ## 思考强度
 
@@ -36,24 +36,24 @@ Claude Code 的思考页最上方有一个 **Ultracode** 开关，默认关闭�
 
 ## 权限
 
-Relay 没有逐条审批的界面，所以权限档位决定了智能体遇到需要批准的操作时怎么办。
+Relay 没有逐条审批的界面，所以权限档位决定了智能体遇到需要批准的操作时怎么办。Claude Code 被拒绝的操作会在回复的执行步骤里显示为 `Blocked`。
 
 | 智能体 | 档位（第一个以外的含义） |
 |---|---|
-| Claude Code | 完全自动（跳过所有检查）、自动接受编辑（默认）、仅规划（只读） |
+| Claude Code | 完全自动 Bypass（默认，跳过所有检查）、自动 Auto（Claude 逐个检查操作并拒绝有风险的）、自动接受编辑（拒绝需要批准的命令）、仅规划（只读，之后[请你确认计划](questions-and-plans.md)） |
 | Codex | 工作区可写（默认，网络和其他路径受限）、只读、完全访问（无沙箱） |
 | Cursor | 完全自动（默认）、仅规划（只读）、只问答（只读） |
 | OpenCode | 完全自动（默认）、询问（需要批准的操作被拒绝） |
 | Hermes | 自动批准 yolo（默认）、谨慎（拒绝需批准的操作） |
 | Antigravity | 谨慎（默认，拒绝需批准的请求）、自动批准 |
 
-[隔离安装](file-access-mode.md)不提供「完全自动 / 完全访问 / 自动批准」这一档。
+[隔离安装](file-access-mode.md)不提供「完全自动 / 完全访问 / 自动批准」这一档，也不提供 Claude Code 的 Auto；Claude Code 在那里默认为「自动接受编辑」。
 
 按任务选择：只想看看代码时用只读档，要改代码时用可编辑档。
 
 ## 快速模式
 
-Claude Code、Codex 和 Cursor 支持快速模式，默认关闭。它以更高的用量或费用换取更快的响应，是否可用取决于模型、CLI 版本和账号。只在单聊里显示。
+Claude Code、Codex 和 Cursor 支持快速模式，默认关闭。它以更高的用量或费用换取更快的响应，是否可用取决于模型、CLI 版本和账号。只在单聊里显示。Claude Code 的模型或账号不支持时，开关关闭并写明原因。
 
 ## 更新 CLI
 
@@ -61,7 +61,7 @@ Claude Code、Codex 和 Cursor 支持快速模式，默认关闭。它以更高�
 
 ## 设置何时生效
 
-- Claude Code：改设置会重启它的进程并恢复同一对话。
+- Claude Code：下一轮生效，不重启。切入或切出「完全自动」，或在「自动接受编辑」档下打开 Ultracode，会重启它的进程并恢复同一对话，正在运行的后台任务会结束。
 - Codex：模型、思考、快速模式每轮生效；改沙箱会重新打开对话。
 - Cursor：每种组合使用独立进程，切换时在对应进程里恢复对话。Relay 使用自己的 Cursor 配置目录，不会改动主机上 `~/.cursor` 的默认设置。
 - OpenCode、Hermes：直接生效，不重启。

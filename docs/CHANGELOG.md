@@ -10,9 +10,37 @@
   answer as a background reply. It uses quota much faster. Needs Claude Code
   2.1.284 or later and a model with Extra high effort. `relay_agent_settings` in
   Relay MCP can set it too.
+- **Claude can ask you**: when Claude Code has a question or a finished plan, a
+  card appears in the reply. Tap a choice or type an answer and the same turn
+  goes on; approving a plan picks the permission it runs on. With the workspace
+  closed on every device, a notification says that an answer is needed. After 30
+  minutes without an answer Claude carries on alone. Swarms, scheduled messages
+  and Relay MCP never wait.
+- **Send now**: a queued message has a Send now link that puts it into Claude's
+  running turn.
+- **Background tasks**: while Claude Code has background tasks, their count
+  shows above the composer and opens a list with Stop for each.
+- **Slash commands**: typing `/` with Claude Code lists its commands and filters
+  them as you type.
+- **Auto permission** for Claude Code: Claude checks each action and refuses
+  risky ones. Not offered on an isolated install.
 
 ### Changed
 
+- **Claude Code defaults**: new chats use the Bypass permission and Medium
+  effort (were Auto-accept edits and High). Chats with saved settings, and chats
+  created from them, keep theirs. Isolated installs stay on Auto-accept edits.
+- **Claude Code settings without a restart**: model, effort, permission, Fast
+  mode and Ultracode change on the running process, so background tasks
+  survive. Only a change to or from Bypass, or Ultracode under Auto-accept
+  edits, still restarts it.
+- **Claude Code model list** comes from the CLI itself, with the effort levels
+  each model has. The Fast switch is off with a reason when the model or the
+  account does not have it.
+- Claude Code replies appear as they are written, and a turn's own quota
+  reading updates the quota strip without another query. Chat history is written
+  to disk less often while a reply streams.
+- Updated the Claude Agent SDK to 0.3.358.
 - **Codex keepalive, no quota polling**: Codex showed a fresh five-hour
   countdown every time Relay or the ChatGPT app opened, because Codex keeps
   only a window with recorded usage and Relay's quota probe hung up after the
@@ -25,6 +53,16 @@
   reading shortly before and one just after each reset. Turn the Codex
   keepalive off with `ENABLE_CODEX_KEEPALIVE=false`; Codex reset alerts and
   scheduled messages then stop too.
+
+### Fixed
+
+- An API error, a usage limit or an expired login in Claude Code was stored as
+  a normal reply. It now shows as a failed turn with its reason; text written
+  before the failure is kept, and an expired login shows the sign-in notice.
+- A command Claude Code was not allowed to run now shows among the steps as
+  `Blocked`.
+- The Web client with push enabled showed no notice when another session in the
+  open workspace finished.
 
 ## 0.2.2 - 2026-11-24
 

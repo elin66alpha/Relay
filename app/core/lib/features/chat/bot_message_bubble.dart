@@ -10,6 +10,7 @@ import '../../core/models/chat_message.dart';
 import '../../core/i18n/app_strings.dart';
 import '../../core/util/time_format.dart';
 import '../../core/widgets/chat_wallpaper.dart';
+import 'ask_card.dart';
 import 'chat_content.dart';
 
 // A centered, muted one-line status note (e.g. "Conversation compacted")
@@ -109,14 +110,17 @@ class BotMessageBubble extends StatelessWidget {
     required this.errorDetail,
     required this.system,
     required this.cancelled,
+    required this.failed,
     required this.queued,
     required this.progressLines,
     required this.onRetry,
     required this.onEdit,
     required this.onCancelQueued,
     required this.onOptionSelected,
+    required this.onAnswer,
     required this.agentKey,
     required this.agentLabel,
+    this.onSendNow,
     this.highlightQuery,
     this.onTapLink,
   });
@@ -137,12 +141,22 @@ class BotMessageBubble extends StatelessWidget {
   final String? errorDetail;
   final bool system;
   final bool cancelled;
+
+  /// The turn stopped with an error; [errorDetail] says why, unless the reply's
+  /// own text already ends with the reason.
+  final bool failed;
   final bool queued;
   final List<String> progressLines;
   final VoidCallback onRetry;
   final VoidCallback onEdit;
   final VoidCallback onCancelQueued;
+
+  /// Puts a queued message into the running turn; null when it takes none.
+  final VoidCallback? onSendNow;
   final void Function(String option) onOptionSelected;
+
+  /// See [AskCard.onAnswer].
+  final Future<void> Function(List<List<String>> choices) onAnswer;
 
   /// See [MessageText.onTapLink].
   final void Function(String href)? onTapLink;
@@ -163,6 +177,10 @@ class BotMessageBubble extends StatelessWidget {
     // message keeps the simpler one-block layout with a single timestamp below.
     final List<MessageSegment> segments = message.segments;
     final bool segmented = !isUser && !system && segments.length > 1;
+    // Nothing streams while a question is open, so what it is about (a plan,
+    // most of all) is already shown formatted.
+    final AgentAsk? ask = message.ask;
+    final bool formatted = !streaming || ask != null;
     // Claude sometimes ends a finished answer with a "pick one" question + list;
     // surface those choices as buttons that send the pick back as a new message.
     final List<String>? optionPrompt = (!isUser && !system && !streaming)
@@ -215,13 +233,13 @@ class BotMessageBubble extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        if (awaitingFirstToken && message.content.isEmpty)
+        if (awaitingFirstToken && message.content.isEmpty && ask == null)
           TypingDots(color: textColor)
         else if (segmented)
           SegmentedContent(
             segments: segments,
             color: textColor,
-            formatInlineEmphasis: !streaming,
+            formatInlineEmphasis: formatted,
             highlightQuery: highlightQuery,
             onTapLink: onTapLink,
             trailing: actions,
@@ -257,7 +275,7 @@ class BotMessageBubble extends StatelessWidget {
             MessageText(
               text: message.content,
               color: textColor,
-              formatInlineEmphasis: !isUser && !streaming,
+              formatInlineEmphasis: !isUser && formatted,
               highlightQuery: highlightQuery,
               onTapLink: onTapLink,
             ),
@@ -272,7 +290,7 @@ class BotMessageBubble extends StatelessWidget {
           ProgressLines(
             lines: progressLines,
             color: textColor,
-            active: true,
+            active: ask == null,
           ),
         ] else if (finishedSteps.isNotEmpty) ...<Widget>[
           if (message.content.isNotEmpty) const SizedBox(height: 6),
@@ -292,6 +310,23 @@ class BotMessageBubble extends StatelessWidget {
             icon: Icons.stop_circle_outlined,
             text: context.l10n.cancelled,
             color: textColor,
+          ),
+        ],
+        if (failed) ...<Widget>[
+          const SizedBox(height: 8),
+          MessageStatus(
+            icon: Icons.error_outline_rounded,
+            text: errorDetail ?? context.l10n.turnFailed,
+            color: colors.error,
+          ),
+        ],
+        if (ask != null) ...<Widget>[
+          if (message.content.isNotEmpty || progressLines.isNotEmpty)
+            const SizedBox(height: 12),
+          AskCard(
+            key: ValueKey<String>(ask.id),
+            ask: ask,
+            onAnswer: onAnswer,
           ),
         ],
       ],
@@ -370,13 +405,14 @@ class BotMessageBubble extends StatelessWidget {
                     context.l10n.queuedFollowUp,
                     style: TextStyle(fontSize: 11, color: colors.outline),
                   ),
-                  const SizedBox(width: 10),
-                  InkWell(
-                    onTap: onCancelQueued,
-                    child: Text(
-                      context.l10n.cancel,
-                      style: TextStyle(fontSize: 11, color: colors.primary),
+                  if (onSendNow != null)
+                    _QueuedAction(
+                      label: context.l10n.sendNow,
+                      onTap: onSendNow!,
                     ),
+                  _QueuedAction(
+                    label: context.l10n.cancel,
+                    onTap: onCancelQueued,
                   ),
                 ],
               ),
@@ -425,6 +461,30 @@ class BotMessageBubble extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _QueuedAction extends StatelessWidget {
+  const _QueuedAction({required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 10),
+      child: InkWell(
+        onTap: onTap,
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            color: Theme.of(context).colorScheme.primary,
+          ),
+        ),
       ),
     );
   }

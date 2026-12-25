@@ -1,6 +1,6 @@
 'use strict';
 
-// Dynamic model discovery: read the model list each agent CLI actually ships so
+// Dynamic model discovery: read the model list each agent CLI actually offers so
 // the picker tracks the installed binary instead of a hand-maintained catalog.
 // When a CLI updates (e.g. `claude update` adds Fable 5), the new models appear
 // here automatically — no code change.
@@ -42,73 +42,6 @@ function fileStamp(filePath) {
   } catch (_err) {
     return null;
   }
-}
-
-// Stream a potentially large binary in chunks, collecting every match
-// of `regex` without loading the whole file into memory. A short tail overlap
-// between chunks keeps a token from being missed at a boundary.
-function scanFile(filePath, regex) {
-  const found = new Set();
-  let fd;
-  try {
-    fd = fs.openSync(filePath, 'r');
-    const CHUNK = 1 << 20; // 1 MiB
-    const buf = Buffer.allocUnsafe(CHUNK);
-    let tail = '';
-    let position = 0;
-    let bytesRead;
-    while ((bytesRead = fs.readSync(fd, buf, 0, CHUNK, position)) > 0) {
-      position += bytesRead;
-      const text = tail + buf.toString('latin1', 0, bytesRead);
-      let match;
-      regex.lastIndex = 0;
-      while ((match = regex.exec(text)) !== null) found.add(match[0]);
-      tail = text.slice(-64);
-    }
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-  return found;
-}
-
-// ---- claude -----------------------------------------------------------------
-
-const CLAUDE_FAMILY_LABEL = {
-  opus: 'Opus',
-  sonnet: 'Sonnet',
-  haiku: 'Haiku',
-  fable: 'Fable',
-};
-const CLAUDE_FAMILY_ORDER = ['opus', 'sonnet', 'haiku', 'fable'];
-const CLAUDE_ID_RE = /claude-(?:opus|sonnet|haiku|fable)-\d+(?:-\d+)*/g;
-
-// Collapse the many raw ids (dated snapshots, -v1, -fast, -0 aliases) into one
-// canonical "family major[.minor]" entry each, e.g. claude-opus-4-1-20250805
-// and claude-opus-4-1 both fold to claude-opus-4-1 / "Opus 4.1".
-function parseClaudeModels(raw) {
-  const byId = new Map();
-  for (const token of raw) {
-    const m = /^claude-(opus|sonnet|haiku|fable)-(\d+(?:-\d+)*)$/.exec(token);
-    if (!m) continue;
-    const family = m[1];
-    const parts = m[2].split('-');
-    const major = parts[0];
-    let minor = parts[1];
-    // A real minor is 1-2 digits; an 8-digit group is a date snapshot, and a
-    // trailing 0 (4-0) is just the base version.
-    if (minor === undefined || minor.length > 2 || minor === '0') minor = null;
-    const id = minor
-      ? `claude-${family}-${major}-${minor}`
-      : `claude-${family}-${major}`;
-    if (byId.has(id)) continue;
-    byId.set(id, {
-      id,
-      label: `${CLAUDE_FAMILY_LABEL[family]} ${major}${minor ? `.${minor}` : ''}`,
-      args: ['--model', id],
-      _sort: [CLAUDE_FAMILY_ORDER.indexOf(family), Number(major), Number(minor || 0)],
-    });
-  }
-  return sortByFamilyThenVersionDesc([...byId.values()]);
 }
 
 // ---- codex -------------------------------------------------------------------
@@ -268,16 +201,6 @@ function runCodexCatalog(args, timeout = 5000) {
 
 // ---- shared helpers ----------------------------------------------------------
 
-function sortByFamilyThenVersionDesc(list) {
-  list.sort(
-    (a, b) =>
-      a._sort[0] - b._sort[0] ||
-      b._sort[1] - a._sort[1] ||
-      b._sort[2] - a._sort[2],
-  );
-  return list.map(({ _sort, ...rest }) => rest);
-}
-
 // `codex` on PATH is normally a thin JS launcher. Stamp the per-platform Rust
 // binary inside the package so an npm update invalidates discovery even when the
 // launcher's path remains unchanged.
@@ -312,13 +235,6 @@ function locateCodexBinary() {
 }
 
 const STRATEGIES = {
-  claude: {
-    locate: () => resolveBin('claude'),
-    discover: (bin) => {
-      const list = parseClaudeModels(scanFile(bin, CLAUDE_ID_RE));
-      return list.length ? list : null;
-    },
-  },
   codex: {
     locate: () => locateCodexBinary(),
     discover: () => {
@@ -338,11 +254,11 @@ const STRATEGIES = {
 };
 
 // Catalogs that come from asking the CLI rather than reading its files, fetched
-// asynchronously by refreshAgentModels in agents.js: Cursor over ACP
-// (`cursor/list_available_models`; no CLI command prints the ids its ACP server
-// accepts), OpenCode from `opencode models` (its free list changes server-side),
-// Hermes from its configured model. The last list is kept on disk so the picker
-// survives a restart without a subprocess.
+// asynchronously by refreshAgentModels in agents.js: Claude from its handshake,
+// Cursor over ACP (`cursor/list_available_models`; no CLI command prints the ids
+// its ACP server accepts), OpenCode from `opencode models` (its free list changes
+// server-side), Hermes from its configured model. The last list is kept on disk
+// so the picker survives a restart without a subprocess.
 const REPORTED_MODELS_FILE = process.env.RELAY_REPORTED_MODELS_FILE
   ? path.resolve(process.env.RELAY_REPORTED_MODELS_FILE)
   : path.join(__dirname, '..', 'reported-models.json');
@@ -352,6 +268,42 @@ const REPORTED_ID_RE = /^[\x21-\x7e]{1,200}$/;
 function reportedText(value, fallback) {
   const text = typeof value === 'string' ? value.trim().slice(0, 120) : '';
   return text || fallback;
+}
+
+// Why Fast mode is off, for the reasons that last. The others are a check that
+// has not finished or failed, which says nothing about the account.
+const FAST_OFF_REASONS = new Set([
+  'free', 'preference', 'extra_usage_disabled', 'not_first_party', 'disabled_by_env',
+]);
+
+// One picker entry per Claude model, default first. The CLI's alias rows
+// (`default`, `opus`, ...) name the model they resolve to, and each model is
+// listed once under that full id, so a stored choice never moves to another
+// model when an alias does. `noFast` says why the Fast switch cannot work. A
+// CLI too old to report efforts or Fast mode leaves those open.
+function parseClaudeCatalog({ models: listed, fastOff } = {}) {
+  const rows = (Array.isArray(listed) ? listed : []).filter(Boolean);
+  const reportsEfforts = rows.some((row) => Array.isArray(row.supportedEffortLevels));
+  const reportsFast = rows.some((row) => row.supportsFastMode);
+  const models = new Map();
+  for (const row of rows) {
+    const id = String(row.resolvedModel || row.value || '').replace(/-\d{8}$/, '');
+    if (!REPORTED_ID_RE.test(id) || models.has(id)) continue;
+    const known = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/.exec(id);
+    const label = known
+      ? `${optionLabel(known[1])} ${known[2]}${known[3] ? `.${known[3]}` : ''}`
+      : reportedText(row.value === 'default' ? '' : row.displayName, id);
+    const model = { id, label, auto: row.supportsAutoMode === true };
+    if (reportsEfforts) {
+      model.efforts = (row.supportedEffortLevels || [])
+        .filter((effort) => SAFE_EFFORT_ID_RE.test(effort))
+        .map((effort) => ({ id: effort, label: optionLabel(effort) }));
+    }
+    if (reportsFast && !row.supportsFastMode) model.noFast = 'model';
+    else if (FAST_OFF_REASONS.has(fastOff)) model.noFast = fastOff;
+    models.set(id, model);
+  }
+  return [...models.values()];
 }
 
 // One picker entry per Cursor model: `[{ value, name, configOptions }]`. The
@@ -531,6 +483,7 @@ module.exports = {
   clearModelDiscoveryCache,
   discoverModels,
   hermesModelOptions,
+  parseClaudeCatalog,
   parseCodexCatalog,
   parseCursorCatalog,
   parseOpenCodeModels,

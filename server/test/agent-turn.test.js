@@ -386,6 +386,107 @@ test('the last context size the agent reports is kept on the reply and in histor
   ]);
 });
 
+test('tokens go out in batches, in place among the other events', async () => {
+  const response = fakeResponse();
+  const harness = makeHarness(async (onEvent) => {
+    for (const text of ['a', 'b', 'c']) onEvent({ type: 'delta', text });
+    onEvent({ type: 'progress', line: 'Tool: ls' });
+    onEvent({ type: 'delta', text: 'd' });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    for (const text of ['e', 'f']) onEvent({ type: 'delta', text });
+    return 'abcdef';
+  });
+  const responder = createChatResponder({ req: reqWithAccept('text/event-stream'), res: response });
+  await runAgentTurn(turnOptions({ responder, dependencies: harness.dependencies }));
+  assert.deepEqual(
+    parseSse(response.writes).slice(1, -1).map(({ data }) => data.text || data.line),
+    ['a', 'bc', 'Tool: ls', 'd', 'e', 'f'],
+  );
+  assert.equal(harness.histories.get('scope')[1].content, 'abcdef');
+});
+
+test('a failed turn keeps what was written, says why and notifies', async () => {
+  const harness = makeHarness(async (onEvent) => {
+    onEvent({ type: 'delta', text: 'Half the work' });
+    throw new Error('API Error: Overloaded');
+  });
+  const sent = [];
+  await runAgentTurn(turnOptions({
+    dependencies: harness.dependencies,
+    notifyTaskCompletion: ({ content, outcome }) => sent.push([content, outcome]),
+  }));
+  const { content, metadata } = harness.histories.get('scope')[1];
+  assert.equal(content, 'Half the work\n\nAPI Error: Overloaded');
+  assert.deepEqual(metadata.segments.map((segment) => segment.text), ['Half the work', 'API Error: Overloaded']);
+  assert.equal(metadata.errorCode, 'AGENT_ERROR');
+  assert.deepEqual(sent, [['API Error: Overloaded', 'failed']]);
+});
+
+test('a question waits on every device, survives a reload and takes one answer', async () => {
+  const response = fakeResponse();
+  const runState = { cancelled: false };
+  const sent = [];
+  const signal = new AbortController().signal;
+  const pick = (label) => ({ kind: 'question', questions: [{ question: `${label}?`, options: [{ label }] }] });
+  const harness = makeHarness(async (onEvent, { onAsk }) => {
+    onEvent({ type: 'delta', text: 'Let me ask.' });
+    // Asked at once, shown one after the other.
+    const answers = await Promise.all([onAsk(pick('A'), signal), onAsk(pick('B'), signal)]);
+    onEvent({ type: 'permission', id: 'auto' });
+    return JSON.stringify(answers);
+  });
+  const saved = [];
+  harness.dependencies.setSettings = (...args) => saved.push(args);
+  const responder = createChatResponder({ req: reqWithAccept('text/event-stream'), res: response });
+  const turn = runAgentTurn(turnOptions({
+    responder, runState, interactive: true, dependencies: harness.dependencies,
+    notifyTaskCompletion: ({ content, outcome }) => sent.push([content, outcome]),
+  }));
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const stored = () => harness.histories.get('scope')[1].metadata.ask;
+
+  await tick();
+  assert.equal(stored().questions[0].question, 'A?');
+  assert.equal(stored().id, runState.ask.id);
+  assert.equal('settle' in stored(), false);
+  runState.ask.settle({ choices: [['A']] });
+  await tick();
+  assert.equal(stored().questions[0].question, 'B?');
+  runState.ask.settle({ text: 'neither' });
+  await turn;
+
+  assert.equal(stored(), null);
+  assert.equal(runState.ask, null);
+  const asks = (list) => list.map((ask) => ask && ask.questions[0].question);
+  const direct = parseSse(response.writes).filter((event) => event.event === 'agent_ask');
+  const shared = harness.broadcasts.filter((event) => event.type === 'agent_ask');
+  assert.deepEqual(asks(direct.map((event) => event.data.ask)), ['A?', null, 'B?', null]);
+  assert.deepEqual(asks(shared.map((event) => event.payload.ask)), ['A?', null, 'B?', null]);
+  assert.deepEqual(sent.slice(0, 2), [['A?', 'ask'], ['B?', 'ask']]);
+  assert.deepEqual(saved, [['claude', 'scope', { permission: 'auto' }, 'context']]);
+});
+
+test('a question goes away with its turn, and nobody is asked who cannot answer', async () => {
+  const controller = new AbortController();
+  const runState = {};
+  let answer = 'pending';
+  const harness = makeHarness(async (_onEvent, { onAsk }) => {
+    const asked = onAsk({ kind: 'question', questions: [{ question: 'Sure?', options: [] }] }, controller.signal);
+    setImmediate(() => controller.abort());
+    answer = await asked;
+    return 'done';
+  });
+  await runAgentTurn(turnOptions({ runState, interactive: true, dependencies: harness.dependencies }));
+  assert.equal(answer, null);
+  assert.equal(runState.ask, null);
+
+  const silent = makeHarness(async (_onEvent, options) => {
+    assert.equal('onAsk' in options, false);
+    return 'done';
+  });
+  await runAgentTurn(turnOptions({ dependencies: silent.dependencies }));
+});
+
 test('no-op responder broadcasts scheduled progress and does not require task notification', async () => {
   const harness = makeHarness(async (onEvent) => {
     onEvent({ type: 'progress', line: 'quota resumed' });
@@ -493,6 +594,11 @@ test('a background turn without a known trigger still says it started on its own
   turn.onMessage(claudeText('m1', 'Hi again.'));
   assert.deepEqual(started[0].progressLines, ['Claude continued on its own.']);
   turn.fail(new Error('gone'));
+
+  const late = claudeBackgroundTurn((start) => started.push(start), [], null, true);
+  late.onMessage(claudeText('m2', 'Your late message.'));
+  assert.deepEqual(started[1].progressLines, [], 'a message of the user started this one');
+  late.fail(new Error('gone'));
 });
 
 test('a cancelled background turn interrupts Claude and rejects as cancelled', async () => {
@@ -505,8 +611,15 @@ test('a cancelled background turn interrupts Claude and rejects as cancelled', a
   const done = started[0].run(() => {});
   started[0].cancel();
   assert.equal(interrupted, 1);
-  turn.finish({ type: 'result', subtype: 'error_during_execution' });
+  turn.finish({ type: 'result', subtype: 'error_during_execution', is_error: true });
   await assert.rejects(done, { name: 'AgentCancelledError' });
+});
+
+test('a background turn that fails shows, even before it wrote anything', async () => {
+  const started = [];
+  const turn = claudeBackgroundTurn((start) => started.push(start), []);
+  turn.finish({ type: 'result', subtype: 'success', is_error: true, result: 'Usage limit reached' });
+  await assert.rejects(started[0].run(() => {}), { message: 'Usage limit reached' });
 });
 
 test('a finished turn notifies only when no device has its workdir open', () => {
@@ -526,6 +639,8 @@ test('a finished turn notifies only when no device has its workdir open', () => 
     `${'x'.repeat(137)}...`,
     'Task completed.',
   ]);
+  notify({ agent, scopeWorkdir: '/away', content: 'Overloaded', outcome: 'failed' });
+  assert.equal(sent.pop().title, 'Claude stopped with an error');
   assert.equal(sent[0].title, 'Claude finished');
   assert.equal(sent[0].category, 'task');
   assert.equal(sent[0].scopeWorkdir, '/away');

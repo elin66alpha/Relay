@@ -12,7 +12,7 @@ Turn each on or off in **Settings → Notifications**:
 
 | Switch | Alerts when |
 |---|---|
-| Task completion alerts | a turn finishes while **no device** is viewing that workspace; it shows the reply's first line |
+| Task completion alerts | a turn finishes, fails, or [waits for your answer](questions-and-plans.md) while **no device** is viewing that workspace; it shows the first line of the reply or the question |
 | Quota reset alerts | a quota window resets |
 
 ## Platforms

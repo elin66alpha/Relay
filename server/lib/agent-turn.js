@@ -9,6 +9,13 @@ const {
 const { redactSensitiveText } = require('./history');
 const { wantsStream, writeStreamEvent, endStream } = require('./sse');
 
+// Tokens arrive faster than a screen repaints. The first of a stretch goes out
+// at once, the rest together this often.
+const DELTA_MS = 80;
+// How long a question waits before the agent is told that nobody is there. It
+// then ends its turn, and the question can be answered with a normal message.
+const ASK_MS = 30 * 60 * 1000;
+
 function agentPayload(agent) {
   return { key: agent.key, label: agent.label };
 }
@@ -138,6 +145,8 @@ async function runAgentTurn(options) {
     finalizeContent = defaultFinalizeContent,
     historyMetadata = {},
     initialProgressLines = [],
+    // Whether the app that sent this message can show a question card.
+    interactive = false,
     notifyTaskCompletion,
     // Where a turn the agent later runs on its own is delivered.
     onBackgroundTurn,
@@ -172,6 +181,7 @@ async function runAgentTurn(options) {
     runAgent,
     runningScopes,
     scopeChains,
+    setSettings,
     touchChatSession,
     updateHistoryMessage,
     upsertHistoryMessage,
@@ -349,28 +359,48 @@ async function runAgentTurn(options) {
   // The latest context size the agent reported, kept on the finished reply.
   let context = null;
   let settings;
+  const broadcast = (type, payload) =>
+    broadcastScope(type, { scopeWorkdir: workdir, agent, session, requestId, deviceId, ...payload });
+  // To the client that sent the message, or to every client when it holds no
+  // stream open.
+  const sendEvent = (type, payload) => {
+    const handled = responder.event(type, directEventPayload({
+      requestId, deviceId, agent, session, ...payload,
+    }));
+    if (!handled) broadcast(type, payload);
+    return handled;
+  };
+
+  let pendingDelta = '';
+  let deltaTimer = null;
+  const flushDelta = () => {
+    if (!pendingDelta) return;
+    const text = pendingDelta;
+    pendingDelta = '';
+    persistDelta(text);
+    sendEvent('agent_delta', { text });
+  };
+  const nextDeltaBatch = () => {
+    deltaTimer = pendingDelta ? setTimeout(nextDeltaBatch, DELTA_MS) : null;
+    flushDelta();
+  };
+
   const emitRunEvent = (event) => {
+    if (event && event.type === 'delta') {
+      const text = String(event.text || '');
+      if (!text) return;
+      streamedText += text;
+      pendingDelta += text;
+      if (!deltaTimer) nextDeltaBatch();
+      return;
+    }
+    // Everything else keeps its place after the text before it.
+    flushDelta();
     if (!event || event.type === 'progress') {
       const line = event && event.line ? String(event.line) : '';
       if (!line) return;
       persistProgressLine(line);
-      const handled = responder.event('agent_progress', directEventPayload({
-        requestId,
-        deviceId,
-        agent,
-        session,
-        line,
-      }));
-      if (!handled) {
-        broadcastScope('agent_progress', {
-          scopeWorkdir: workdir,
-          agent,
-          session,
-          requestId,
-          deviceId,
-          line,
-        });
-      }
+      sendEvent('agent_progress', { line });
       return;
     }
     if (event.type === 'context') {
@@ -385,65 +415,76 @@ async function runAgentTurn(options) {
     }
     if (event.type === 'segment') {
       persistSegmentBoundary();
-      const handled = responder.event('agent_segment', directEventPayload({
-        requestId,
-        deviceId,
-        agent,
-        session,
-      }));
-      if (!handled) {
-        broadcastScope('agent_segment', {
-          scopeWorkdir: workdir,
-          agent,
-          session,
-          requestId,
-          deviceId,
-        });
-      }
+      sendEvent('agent_segment');
       return;
     }
-    if (event.type === 'delta') {
-      const text = String(event.text || '');
-      if (!text) return;
-      streamedText += text;
-      persistDelta(text);
-      const handled = responder.event('agent_delta', directEventPayload({
-        requestId,
-        deviceId,
-        agent,
-        session,
-        text,
-      }));
-      if (!handled) {
-        broadcastScope('agent_delta', {
-          scopeWorkdir: workdir,
-          agent,
-          session,
-          requestId,
-          deviceId,
-          text,
-        });
-      }
+    if (event.type === 'permission') {
+      // The tier an approved plan is carried out on becomes the chat's tier.
+      setSettings(agentKey, scopeKey, { permission: event.id }, contextKey);
     }
   };
 
-  broadcastScope('agent_start', {
-    scopeWorkdir: workdir,
-    agent,
-    session,
-    requestId,
-    deviceId,
+  // The question on screen goes to every client and into history, so any device
+  // can answer it, also after a reload. Null takes it down.
+  const showAsk = (ask) => {
+    updateAssistantHistory((message) => ({
+      ...message,
+      updatedAt: new Date().toISOString(),
+      metadata: { ...message.metadata, ask },
+    }));
+    if (sendEvent('agent_ask', { ask })) broadcast('agent_ask', { ask });
+  };
+  const askOnce = (question, askSignal) => new Promise((resolve) => {
+    if (askSignal.aborted) {
+      resolve(null);
+      return;
+    }
+    const ask = { id: randomUUID(), ...question };
+    const settle = (answer) => {
+      if (!runState.ask || runState.ask.id !== ask.id) return;
+      runState.ask = null;
+      clearTimeout(timer);
+      showAsk(null);
+      resolve(answer);
+    };
+    const timer = setTimeout(settle, ASK_MS, null);
+    timer.unref?.();
+    askSignal.addEventListener('abort', () => settle(null), { once: true });
+    runState.ask = { ...ask, settle };
+    flushDelta();
+    showAsk(ask);
+    if (typeof notifyTaskCompletion === 'function') {
+      notifyTaskCompletion({
+        agent,
+        scopeWorkdir: workdir,
+        // A plan has no question; its text is the last thing written.
+        content: ask.questions[0].question || (segments.length && segments.at(-1).text),
+        outcome: 'ask',
+      });
+    }
   });
+  // One question at a time, however many the agent asks at once.
+  let lastAsk = Promise.resolve();
+  const onAsk = (question, askSignal) => {
+    lastAsk = lastAsk.then(() => askOnce(question, askSignal));
+    return lastAsk;
+  };
+
+  // A failed turn keeps what the agent wrote, with the reason after it.
+  const finalizeFailedHistory = (reason, errorCode) => {
+    const written = segments.map((segment) => segment.text.trim()).filter(Boolean);
+    if (written.length) segments.push({ ts: new Date().toISOString(), text: reason });
+    finalizeAssistantHistory([...written, reason].join('\n\n'), { errorCode });
+    if (typeof notifyTaskCompletion === 'function') {
+      notifyTaskCompletion({ agent, scopeWorkdir: workdir, content: reason, outcome: 'failed' });
+    }
+  };
+
+  broadcast('agent_start');
   const willQueue =
     runningScopes.has(concurrencyKey) || scopeChains.has(concurrencyKey);
   if (willQueue) {
-    broadcastScope('agent_queued', {
-      scopeWorkdir: workdir,
-      agent,
-      session,
-      requestId,
-      deviceId,
-    });
+    broadcast('agent_queued');
     responder.event('agent_queued', directEventPayload({
       requestId,
       deviceId,
@@ -457,6 +498,7 @@ async function runAgentTurn(options) {
       // The turn may have been cancelled while waiting its turn in the queue.
       if (runState.cancelled) throw new AgentCancelledError();
       runningScopes.add(concurrencyKey);
+      runState.running = true;
       try {
         settings = getSettings(agentKey, scopeKey, contextKey);
         return await runAgent(agentKey, prompt, emitRunEvent, {
@@ -465,9 +507,13 @@ async function runAgentTurn(options) {
           workdir,
           settings,
           ...(onBackgroundTurn ? { onBackgroundTurn } : {}),
+          ...(interactive ? { onAsk } : {}),
         });
       } finally {
         runningScopes.delete(concurrencyKey);
+        clearTimeout(deltaTimer);
+        flushDelta();
+        if (runState.ask) runState.ask.settle(null);
       }
     });
     if (responder.streaming && !streamedText.trim()) {
@@ -513,13 +559,7 @@ async function runAgentTurn(options) {
     if (typeof onBeforeDone === 'function') {
       onBeforeDone({ content: finalContent, rawContent: content, streamedText });
     }
-    broadcastScope('agent_done', {
-      scopeWorkdir: workdir,
-      agent,
-      session,
-      requestId,
-      deviceId,
-    });
+    broadcast('agent_done');
     if (typeof notifyTaskCompletion === 'function') {
       notifyTaskCompletion({
         agent,
@@ -553,13 +593,7 @@ async function runAgentTurn(options) {
       finalizeAssistantHistory(streamedText, { cancelled: true });
       if (!runState.cancelEventSent) {
         runState.cancelEventSent = true;
-        broadcastScope('agent_cancelled', {
-          scopeWorkdir: workdir,
-          agent,
-          session,
-          requestId,
-          deviceId,
-        });
+        broadcast('agent_cancelled');
       }
       responder.cancelled(directEventPayload({
         requestId,
@@ -574,19 +608,11 @@ async function runAgentTurn(options) {
       const message =
         `${agentPayload(agent).label} is not logged in on the backend host. ` +
         'Log in there, then try again.';
-      finalizeAssistantHistory(message, { errorCode: 'NOT_LOGGED_IN' });
+      finalizeFailedHistory(message, 'NOT_LOGGED_IN');
       if (typeof onBeforeError === 'function') {
         onBeforeError({ err, errorMessage: message, code: 'NOT_LOGGED_IN' });
       }
-      broadcastScope('agent_error', {
-        scopeWorkdir: workdir,
-        agent,
-        session,
-        requestId,
-        deviceId,
-        error: message,
-        code: 'NOT_LOGGED_IN',
-      });
+      broadcast('agent_error', { error: message, code: 'NOT_LOGGED_IN' });
       responder.authError(directEventPayload({
         requestId,
         deviceId,
@@ -607,19 +633,11 @@ async function runAgentTurn(options) {
 
     const errorMessage = err.message || 'agent request failed';
     const errorCode = err.code || options.defaultErrorCode || 'AGENT_ERROR';
-    finalizeAssistantHistory(errorMessage, { errorCode });
+    finalizeFailedHistory(errorMessage, errorCode);
     if (typeof onBeforeError === 'function') {
       onBeforeError({ err, errorMessage, code: err.code });
     }
-    broadcastScope('agent_error', {
-      scopeWorkdir: workdir,
-      agent,
-      session,
-      requestId,
-      deviceId,
-      error: errorMessage,
-      code: err.code,
-    });
+    broadcast('agent_error', { error: errorMessage, code: err.code });
     responder.error(directEventPayload({
       requestId,
       deviceId,
@@ -647,15 +665,22 @@ function taskCompletionSnippet(value) {
   return `${firstLine.slice(0, 137)}...`;
 }
 
-// A finished turn notifies devices only when none has its workdir open, since
-// those already see the reply arrive.
+const NOTICE_TITLES = {
+  done: ['finished', '已完成'],
+  failed: ['stopped with an error', '出错停止'],
+  ask: ['needs your answer', '需要你回答'],
+};
+
+// A turn that ends or asks something notifies devices only when none has its
+// workdir open, since those already see it.
 function createTaskCompletionNotifier({ hasPresence, notifyAll }) {
-  return function notifyTaskCompletion({ agent, scopeWorkdir, content }) {
+  return function notifyTaskCompletion({ agent, scopeWorkdir, content, outcome = 'done' }) {
     if (hasPresence(scopeWorkdir)) return;
     const body = taskCompletionSnippet(content);
+    const [title, titleZh] = NOTICE_TITLES[outcome];
     notifyAll({
-      title: `${agent.label} finished`,
-      titleZh: `${agent.label} 已完成`,
+      title: `${agent.label} ${title}`,
+      titleZh: `${agent.label} ${titleZh}`,
       message: body,
       messageZh: body,
       scopeWorkdir,

@@ -63,6 +63,6 @@ test('a failing CLI resolves and keeps the last catalog', { skip }, async () => 
 
 test('an agent without a catalog fetcher resolves without running anything', async () => {
   const before = runs();
-  await refreshAgentModels('claude', { force: true });
+  await refreshAgentModels('codex', { force: true });
   assert.equal(runs(), before);
 });

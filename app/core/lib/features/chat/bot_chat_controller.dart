@@ -35,6 +35,8 @@ class BotChatController extends ChangeNotifier {
   static const String _cancelledKey = 'cancelled';
   static const String _segmentsKey = 'segments';
   static const String _queuedKey = 'queued';
+  static const String _askKey = 'ask';
+  static const String _errorCodeKey = 'errorCode';
 
   final BackendClient _backendClient;
   late final ChatPushRegistration _pushRegistration = ChatPushRegistration(
@@ -66,6 +68,7 @@ class BotChatController extends ChangeNotifier {
   final Set<String> _loadingSessions = <String>{};
   final List<ChatMessage> _messages = <ChatMessage>[];
   int? _contextWindow;
+  List<AgentTask> _tasks = const <AgentTask>[];
   // Ids of follow-up messages typed while a turn was running, in send order.
   // They show as pending bubbles and are sent automatically, one at a time, as
   // each turn finishes — so the composer behaves like Claude Code / Codex.
@@ -112,6 +115,10 @@ class BotChatController extends ChangeNotifier {
   bool _quotaPushEnabled = true;
   bool _taskPushEnabled = true;
 
+  /// Whether the app is in the background, where a question on screen would go
+  /// unseen.
+  bool appHidden = false;
+
   // A read-only view over the live list (O(1)), not a copy. The chat screen
   // reads this on every (throttled) streaming rebuild, so copying the whole
   // history each time was O(n) churn that grew with the conversation.
@@ -125,6 +132,9 @@ class BotChatController extends ChangeNotifier {
   final ValueNotifier<int> _streamUpdates = ValueNotifier<int>(0);
   int get messageCount => _messages.length;
   int? get contextWindow => _contextWindow;
+
+  /// What the conversation's agent still runs in the background.
+  List<AgentTask> get tasks => _tasks;
   bool get isThinking => _activeRequestId != null;
   bool get isHistoryLoading => _historyLoading;
   bool get isCancelling => _isCancelling;
@@ -462,6 +472,10 @@ class BotChatController extends ChangeNotifier {
   bool isCancelled(ChatMessage message) =>
       message.metadata[_cancelledKey] == true;
 
+  /// A reply whose turn stopped with an error.
+  bool isFailed(ChatMessage message) =>
+      !message.isUser && message.metadata[_errorCodeKey] != null;
+
   String? errorDetailFor(ChatMessage message) =>
       message.metadata[_errorDetailKey] as String?;
 
@@ -516,6 +530,7 @@ class BotChatController extends ChangeNotifier {
     _detachVisibleTurnForContextSwitch();
     _machine = null;
     _contextWindow = null;
+    _tasks = const <AgentTask>[];
     _messages.clear();
     _clearStreamBuffers();
     _pendingQueue.clear();
@@ -549,6 +564,7 @@ class BotChatController extends ChangeNotifier {
     _stopHistoryPolling();
     // An emptied conversation still shows its limit: 0 / window.
     _contextWindow = latestContextUsage(_messages)?.size ?? _contextWindow;
+    _tasks = const <AgentTask>[];
     _messages.clear();
     _clearStreamBuffers();
     _pendingQueue.clear();
@@ -597,6 +613,16 @@ class BotChatController extends ChangeNotifier {
     final String text = rawText.trim();
     if (text.isEmpty || _machine == null) return;
 
+    // While the agent waits for an answer, this is it.
+    final ChatMessage? asking = _asking;
+    if (asking != null) {
+      try {
+        if (await answerAsk(asking, text: text)) return;
+      } catch (err) {
+        _appendSystemMessage(_friendlyError(err));
+      }
+    }
+
     final ChatMessage userMessage = ChatMessage.user(text);
     // A turn is already running (ours or mirrored): hold this as a pending
     // follow-up and let it auto-send when the conversation frees up.
@@ -624,6 +650,124 @@ class BotChatController extends ChangeNotifier {
     _pendingQueue.remove(message.id);
     _messages.removeWhere((ChatMessage m) => m.id == message.id);
     notifyListeners();
+  }
+
+  // The reply that waits on the user.
+  ChatMessage? get _asking => _messages.reversed
+      .where((ChatMessage message) => message.ask != null)
+      .firstOrNull;
+
+  bool get isAsking => _asking != null;
+
+  /// Answers the question [message] waits on. False when it was no longer open:
+  /// another device answered it, or the turn ended.
+  Future<bool> answerAsk(
+    ChatMessage message, {
+    List<List<String>>? choices,
+    String? text,
+  }) async {
+    final AgentAsk? ask = message.ask;
+    final String requestId = message.metadata[_requestIdKey] as String? ?? '';
+    if (ask == null || requestId.isEmpty) return false;
+    bool accepted = true;
+    try {
+      await _backendClient.answerAsk(
+        requestId: requestId,
+        askId: ask.id,
+        choices: choices,
+        text: text,
+      );
+    } on BackendException catch (err) {
+      if (err.code != 'ASK_CLOSED' && err.code != 'REQUEST_NOT_FOUND') rethrow;
+      accepted = false;
+    }
+    final int index = _assistantIndexForRequest(requestId);
+    if (index != -1 && _messages[index].ask?.id == ask.id) {
+      _setAsk(requestId, null);
+    }
+    return accepted;
+  }
+
+  void _setAsk(String requestId, Object? ask) {
+    final int index = _assistantIndexForRequest(requestId);
+    if (index == -1) return;
+    // What was written before the question shows with it.
+    _flushStreamBuffer(requestId);
+    _messages[index] = _messages[index].copyWith(
+      metadata: <String, Object?>{..._messages[index].metadata, _askKey: ask},
+    );
+    notifyListeners();
+  }
+
+  /// Whether a queued follow-up can join the running turn. Only Claude takes a
+  /// message midway, and a waiting question takes an answer instead.
+  bool get canSteer =>
+      _agent.key == 'claude' && !isAsking && (isThinking || _remoteActive);
+
+  /// Moves a queued follow-up into the running turn, where the reply quotes it.
+  /// It stays queued when that fails, for instance because the turn is ending.
+  Future<void> steerQueued(ChatMessage message) async {
+    final String? requestId = _activeRequestId ?? _lastStreamingRequestId();
+    final String? sessionId = activeSessionId;
+    if (requestId == null || sessionId == null || !isQueued(message)) return;
+    final String agentKey = _agent.key;
+    // Off the queue first, so the end of the turn cannot send it a second time.
+    final int place = _pendingQueue.indexOf(message.id);
+    _pendingQueue.removeAt(place);
+    notifyListeners();
+    try {
+      await _backendClient.steerMessage(requestId, message.content);
+      _messages.removeWhere((ChatMessage m) => m.id == message.id);
+      notifyListeners();
+    } catch (_) {
+      if (_agent.key != agentKey || activeSessionId != sessionId) {
+        _pendingDrafts.stash(agentKey, sessionId, <String>[
+          message.content,
+          ..._pendingDrafts.take(agentKey, sessionId),
+        ]);
+        rethrow;
+      }
+      // A history refresh meanwhile drops a bubble that is not queued.
+      if (!_messages.any((ChatMessage m) => m.id == message.id)) {
+        _messages.add(message);
+      }
+      _pendingQueue.insert(place.clamp(0, _pendingQueue.length), message.id);
+      notifyListeners();
+      unawaited(_maybeDrainQueue());
+      rethrow;
+    }
+  }
+
+  /// Re-reads what still runs in the background, also while a turn streams.
+  Future<void> refreshTasks() async {
+    final MachineCredential? machine = _machine;
+    final String? sessionId = activeSessionId;
+    if (machine == null || sessionId == null || sessionId.isEmpty) return;
+    final ChatHistory? history = await _fetchHistoryIfCurrent(
+      _agent,
+      machine,
+      sessionId,
+      tail: 1,
+    );
+    if (history == null) return;
+    _tasks = history.tasks;
+    notifyListeners();
+  }
+
+  Future<void> stopTask(AgentTask task) async {
+    final String? sessionId = activeSessionId;
+    if (sessionId == null) return;
+    try {
+      await _backendClient.stopTask(
+        agentKey: _agent.key,
+        sessionId: sessionId,
+        taskId: task.id,
+      );
+    } on BackendException catch (err) {
+      // It ended on its own first.
+      if (err.code != 'TASK_NOT_FOUND') rethrow;
+    }
+    await refreshTasks();
   }
 
   // Send the next pending follow-up if the conversation is idle. Safe to call
@@ -777,6 +921,7 @@ class BotChatController extends ChangeNotifier {
   }) async {
     _stashAndClearPendingDraftsForCurrentSession();
     _contextWindow = null;
+    _tasks = const <AgentTask>[];
     _messages.clear();
     _clearStreamBuffers();
     _pendingQueue.clear();
@@ -891,11 +1036,13 @@ class BotChatController extends ChangeNotifier {
   Future<ChatHistory?> _fetchHistoryIfCurrent(
     CliAgent agent,
     MachineCredential machine,
-    String sessionId,
-  ) async {
+    String sessionId, {
+    int? tail,
+  }) async {
     final ChatHistory history = await _backendClient.fetchHistory(
       agent.key,
       sessionId: sessionId,
+      tail: tail,
     );
     if (_agent.key != agent.key ||
         _machine?.id != machine.id ||
@@ -910,6 +1057,7 @@ class BotChatController extends ChangeNotifier {
   void _applyHistorySnapshot(ChatHistory history) {
     _contextWindow =
         latestContextUsage(history.messages)?.size ?? history.contextWindow;
+    _tasks = history.tasks;
     // Locally-queued follow-ups aren't in server history yet; keep them (at the
     // end, preserving order) so a snapshot refresh never drops pending input.
     final List<ChatMessage> pending = _pendingQueue.isEmpty
@@ -925,14 +1073,18 @@ class BotChatController extends ChangeNotifier {
     _restorePendingTurnFromHistory();
   }
 
-  bool _historySnapshotMatchesCurrent(List<ChatMessage> history) {
-    if (history.length != _messages.length) return false;
-    if (history.isEmpty) return true;
-    final ChatMessage fetched = history.last;
+  bool _historySnapshotMatchesCurrent(ChatHistory history) {
+    if (history.messages.length != _messages.length ||
+        !listEquals(history.tasks, _tasks)) {
+      return false;
+    }
+    if (_messages.isEmpty) return true;
+    final ChatMessage fetched = history.messages.last;
     final ChatMessage current = _messages.last;
     return fetched.id == current.id &&
         fetched.content.length == current.content.length &&
-        fetched.metadata[_streamingKey] == current.metadata[_streamingKey];
+        fetched.metadata[_streamingKey] == current.metadata[_streamingKey] &&
+        fetched.ask?.id == current.ask?.id;
   }
 
   void _seedStreamBuffersFromMessages() {
@@ -1139,8 +1291,7 @@ class BotChatController extends ChangeNotifier {
         return;
       }
       final bool wasActive = isThinking || _remoteActive;
-      final bool matchesCurrent =
-          _historySnapshotMatchesCurrent(history.messages);
+      final bool matchesCurrent = _historySnapshotMatchesCurrent(history);
       if (!matchesCurrent) _applyHistorySnapshot(history);
       final bool reattachFinished =
           _finishReattachIfNotStreaming(history.messages);
@@ -1283,7 +1434,6 @@ class BotChatController extends ChangeNotifier {
         // stream, which mirror progress and finalize when it completes.
         reattach = true;
       } else {
-        _discardAssistantByRequestId(requestId);
         String detail = _friendlyError(err);
         if (err is BackendException && err.code == 'AGENT_BUSY') {
           detail = _strings.agentBusyRetryLater;
@@ -1292,8 +1442,19 @@ class BotChatController extends ChangeNotifier {
           // Reflect the failure in the banner right away.
           _authStatus[agent.key] = false;
         }
-        deliveryFailed = true;
-        _markUserDeliveryFailed(userMessage.id, detail);
+        _flushStreamBuffer(requestId);
+        final int index = _assistantIndexForRequest(requestId);
+        if (index != -1 && _messages[index].content.trim().isNotEmpty) {
+          // What the agent wrote stays, as it does in the backend's history.
+          _endAssistant(requestId, <String, Object?>{
+            _errorCodeKey: 'AGENT_ERROR',
+            _errorDetailKey: detail,
+          });
+        } else {
+          _discardAssistantByRequestId(requestId);
+          deliveryFailed = true;
+          _markUserDeliveryFailed(userMessage.id, detail);
+        }
       }
     } finally {
       final bool ownsForeground = identical(_foregroundTurn, turn);
@@ -1633,7 +1794,13 @@ class BotChatController extends ChangeNotifier {
     _notifyStreamingUpdate();
   }
 
-  void _markAssistantCancelled(String requestId) {
+  void _markAssistantCancelled(String requestId) => _endAssistant(
+        requestId,
+        const <String, Object?>{_cancelledKey: true},
+      );
+
+  // Ends a reply where it stands, with [outcome] saying why.
+  void _endAssistant(String requestId, Map<String, Object?> outcome) {
     final int index = _assistantIndexForRequest(requestId);
     if (index == -1) return;
     _flushStreamBuffer(requestId);
@@ -1647,7 +1814,7 @@ class BotChatController extends ChangeNotifier {
         ...message.metadata,
         _streamingKey: false,
         _awaitingFirstTokenKey: false,
-        _cancelledKey: true,
+        ...outcome,
       },
     );
     notifyListeners();
@@ -1765,6 +1932,12 @@ class BotChatController extends ChangeNotifier {
       case 'agent_progress':
         _appendProgress(event.data);
         return;
+      case 'agent_ask':
+        _setAsk(
+          event.data['requestId'] as String? ?? '',
+          event.data['ask'],
+        );
+        return;
       case 'agent_queued':
         final String requestId = event.data['requestId'] as String? ?? '';
         if (requestId.isNotEmpty) {
@@ -1800,6 +1973,7 @@ class BotChatController extends ChangeNotifier {
       case 'agent_delta':
       case 'agent_segment':
       case 'agent_progress':
+      case 'agent_ask':
         return true;
     }
     return false;
@@ -1889,7 +2063,13 @@ class BotChatController extends ChangeNotifier {
     if (turn == null) return;
     turn.closeStream?.call();
     notifyListeners();
-    unawaited(_showBackgroundTurnNotification(turn));
+    unawaited(
+      _showTaskNotification(
+        _strings.backgroundSessionFinished(turn.agentLabel, turn.sessionName),
+        agentKey,
+        sessionId,
+      ),
+    );
   }
 
   // Events on the shared event stream, scoped by the backend to our current
@@ -1951,6 +2131,19 @@ class BotChatController extends ChangeNotifier {
                 active.isEmpty ||
                 sessionId == active);
 
+    // A question holds the turn up, so it is announced unless it is on screen.
+    if (event.type == 'agent_ask' &&
+        event.data['ask'] != null &&
+        (appHidden || !activeSessionEvent)) {
+      unawaited(
+        _showTaskNotification(
+          _strings.sessionNeedsAnswer(agentLabel, sessionName),
+          agentKey,
+          sessionId,
+        ),
+      );
+    }
+
     if (exactSession && !activeSessionEvent) {
       if (_isTurnTerminalEvent(event.type)) {
         _completeBackgroundTurn(agentKey, sessionId);
@@ -1991,6 +2184,7 @@ class BotChatController extends ChangeNotifier {
       case 'agent_delta':
       case 'agent_segment':
       case 'agent_progress':
+      case 'agent_ask':
         _beginRemoteMirror();
         return;
       case 'agent_done':
@@ -2011,11 +2205,17 @@ class BotChatController extends ChangeNotifier {
     await _showNotificationOrSystemMessage(message, tag: 'quota');
   }
 
-  Future<void> _showBackgroundTurnNotification(BackgroundTurn turn) async {
-    if (!_taskPushEnabled || _webPushDelivers) return;
+  // The backend pushes a task alert only while no device has the workspace
+  // open, so one shown here is never a second copy.
+  Future<void> _showTaskNotification(
+    String message,
+    String agentKey,
+    String sessionId,
+  ) async {
+    if (!_taskPushEnabled) return;
     await _showNotificationOrSystemMessage(
-      _strings.backgroundSessionFinished(turn.agentLabel, turn.sessionName),
-      tag: 'task:${turn.agentKey}:${turn.sessionId}',
+      message,
+      tag: 'task:$agentKey:$sessionId',
     );
   }
 

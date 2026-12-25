@@ -27,6 +27,56 @@ class MessageSegment {
   final DateTime? createdAt;
 }
 
+/// One question of an [AgentAsk] and what can be picked for it.
+typedef AskQuestion = ({
+  String text,
+  bool multiSelect,
+  List<({String label, String description})> options,
+});
+
+/// What an agent waits for before it goes on: its own questions, or the go-ahead
+/// for its plan. A plan has one question without a text, and the permission
+/// tiers to carry it out on as the choices.
+class AgentAsk {
+  const AgentAsk({
+    required this.id,
+    required this.isPlan,
+    required this.questions,
+  });
+
+  factory AgentAsk.fromJson(Map<String, Object?> json) {
+    List<Map<String, Object?>> maps(Object? raw) => raw is List
+        ? raw
+            .whereType<Map>()
+            .map((Map item) => item.cast<String, Object?>())
+            .toList(growable: false)
+        : const <Map<String, Object?>>[];
+    return AgentAsk(
+      id: json['id'] as String? ?? '',
+      isPlan: json['kind'] == 'plan',
+      questions: <AskQuestion>[
+        for (final Map<String, Object?> question in maps(json['questions']))
+          (
+            text: question['question'] as String? ?? '',
+            multiSelect: question['multiSelect'] == true,
+            options: <({String label, String description})>[
+              for (final Map<String, Object?> option
+                  in maps(question['options']))
+                (
+                  label: option['label'] as String? ?? '',
+                  description: option['description'] as String? ?? '',
+                ),
+            ],
+          ),
+      ],
+    );
+  }
+
+  final String id;
+  final bool isPlan;
+  final List<AskQuestion> questions;
+}
+
 class ChatMessage {
   const ChatMessage({
     required this.id,
@@ -93,6 +143,13 @@ class ChatMessage {
         // called tools.
         .where((MessageSegment s) => s.text.trim().isNotEmpty)
         .toList(growable: false);
+  }
+
+  /// The question this reply waits on, until it is answered or the turn ends.
+  AgentAsk? get ask {
+    final Object? raw = metadata['ask'];
+    if (raw is! Map || metadata['streaming'] != true) return null;
+    return AgentAsk.fromJson(raw.cast<String, Object?>());
   }
 
   /// The context size the agent reported after this reply: tokens the

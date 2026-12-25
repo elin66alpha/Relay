@@ -2,8 +2,8 @@
 title: Claude Code
 category: Agents
 order: 420
-summary: Sign-in, permission tiers, background work, Compress, quota and keepalive.
-keywords: claude, anthropic, claude code, oauth, keepalive, compact
+summary: Sign-in, permission tiers, questions, background tasks, slash commands, quota and keepalive.
+keywords: claude, anthropic, claude code, oauth, keepalive, compact, slash command, background task
 ---
 
 ## Preparation
@@ -15,16 +15,28 @@ Install Claude Code on the backend host and sign in, then check that `claude` ca
 | Control | Note |
 |---|---|
 | Model | main models first; older versions on the Legacy models page |
-| Effort | High by default |
+| Effort | Medium by default |
 | Ultracode | off by default; a switch on the Effort page, see [Model, effort, permission and Fast mode](agent-controls.md) |
-| Permission | Bypass (skips every check), Auto-accept edits (default; other tools may block in non-interactive mode), Plan only (read-only) |
-| Fast mode | off by default |
+| Permission | Bypass (default; skips every check), Auto (Claude checks each action and refuses risky ones), Auto-accept edits (refuses commands that need approval), Plan only (read-only) |
+| Fast mode | off by default; unavailable for some models and accounts, and the switch says why |
 
-Changing any setting restarts that conversation's process and resumes the same conversation, so the next turn is a little slower.
+A chat that already has saved settings keeps them, and a new chat copies those of the chat it is created from. Changes apply from the next turn; see [when settings take effect](agent-controls.md).
+
+## Questions and plans
+
+Claude Code can ask you a question or have its plan approved in the middle of a turn; see [Answer questions and approve plans](questions-and-plans.md).
+
+## Slash commands
+
+Type `/` in the composer to list the commands Claude Code offers in this workspace: its own, yours, the project's and those of plugins. Keep typing to filter; tap one, or press Tab for the first, to put it in the composer, add anything it needs and send.
 
 ## Processes and idling
 
 By default up to 3 Claude processes stay alive and close after 15 idle minutes (`RELAY_CLAUDE_MAX_LIVE`, `RELAY_CLAUDE_IDLE_MS`). A process with background tasks still running (background subagents, Monitor, background shells) is not closed as idle.
+
+## Background tasks
+
+While such tasks run, their count shows at the right above the composer. Tap it for the list, and tap Stop beside a task to end only that one.
 
 ## Background replies
 

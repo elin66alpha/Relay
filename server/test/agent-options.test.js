@@ -14,6 +14,7 @@ const {
   normalizeSettings,
   describeAgent,
   acpSessionOptions,
+  claudePlanChoices,
   claudeSdkOptions,
   codexSessionOptions,
 } = require('../lib/agent-options');
@@ -134,8 +135,18 @@ test('acpSessionOptions translates a pinned hermes model id to ACP form', () => 
 test('normalizeSettings keeps valid ids and repairs invalid ones to defaults', () => {
   assert.deepEqual(
     normalizeSettings('claude', { model: 'bogus', effort: 'low', permission: 'plan' }),
-    { model: 'claude-opus-4-8', effort: 'low', permission: 'plan', fast: 'off', ultracode: 'off' },
+    { model: 'claude-opus-5-6', effort: 'low', permission: 'plan', fast: 'off', ultracode: 'off' },
   );
+});
+
+test('a new Claude chat starts on full bypass at medium effort', () => {
+  const { effort, permission } = describeAgent('claude').defaults;
+  assert.deepEqual({ effort, permission }, { effort: 'medium', permission: 'bypass' });
+  const options = claudeSdkOptions({});
+  assert.equal(options.permissionMode, 'bypassPermissions');
+  assert.equal(options.allowDangerouslySkipPermissions, true);
+  assert.equal(claudeSdkOptions({ permission: 'auto' }).permissionMode, 'auto');
+  assert.equal(claudeSdkOptions({ permission: 'auto' }).allowDangerouslySkipPermissions, undefined);
 });
 
 test('normalizeSettings drops groups an agent does not support', () => {
@@ -187,12 +198,12 @@ test('fast mode is explicit and limited to Claude Code and Codex', () => {
 });
 
 test('Ultracode turns workflows on and lets only the accept-edits tier start one', () => {
-  const off = claudeSdkOptions({});
+  const off = claudeSdkOptions({ permission: 'acceptEdits' });
   assert.deepEqual(off.settings, { fastMode: false, ultracode: false });
   assert.equal(off.allowedTools, undefined);
 
   // It sits beside the effort level instead of replacing it.
-  const on = claudeSdkOptions({ ultracode: 'on', effort: 'low' });
+  const on = claudeSdkOptions({ ultracode: 'on', effort: 'low', permission: 'acceptEdits' });
   assert.equal(on.effort, 'low');
   assert.deepEqual(on.settings, { fastMode: false, ultracode: true, enableWorkflows: true });
   assert.deepEqual(on.allowedTools, ['Workflow']);
@@ -220,8 +231,12 @@ test('an isolated install offers no tier that approves everything or runs unsand
       assert.equal(described.defaults.permission, tiers[0], agent);
     }
     // A choice stored before the install was isolated falls back to a confined tier.
-    assert.equal(normalizeSettings('claude', { permission: 'bypass' }).permission, 'acceptEdits');
-    assert.equal(claudeSdkOptions({ permission: 'bypass' }).permissionMode, 'acceptEdits');
+    for (const permission of ['bypass', 'auto']) {
+      assert.equal(normalizeSettings('claude', { permission }).permission, 'acceptEdits');
+      assert.equal(claudeSdkOptions({ permission }).permissionMode, 'acceptEdits');
+    }
+    // Nor can an approved plan be carried out on one.
+    assert.deepEqual(claudePlanChoices().map((tier) => tier.id), ['acceptEdits']);
     assert.equal(codexSessionOptions({ permission: 'full-access' }).sandbox, 'workspace-write');
     assert.equal(codexSessionOptions({ permission: 'bypass' }).approve, false);
     for (const [agent, permission] of [['opencode', 'bypass'], ['hermes', 'yolo'], ['cursor', 'bypass'], ['agy', 'bypass']]) {
@@ -231,5 +246,7 @@ test('an isolated install offers no tier that approves everything or runs unsand
     if (prev === undefined) delete process.env.RELAY_WORKSPACE_ROOT;
     else process.env.RELAY_WORKSPACE_ROOT = prev;
   }
-  assert.ok(describeAgent('claude').permission.some((tier) => tier.id === 'bypass'));
+  assert.deepEqual(describeAgent('claude').permission.map((tier) => tier.id), [
+    'bypass', 'auto', 'acceptEdits', 'plan',
+  ]);
 });

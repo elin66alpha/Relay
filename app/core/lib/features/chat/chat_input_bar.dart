@@ -8,8 +8,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/backend/backend_client.dart';
+import '../../core/models/agent_options.dart';
 import '../../core/platform/platform_capabilities.dart';
 import '../../core/i18n/app_strings.dart';
+import '../../core/theme/app_theme.dart';
 import '../../core/util/error_text.dart';
 import '../../core/widgets/chat_wallpaper.dart';
 import 'agent_controls.dart';
@@ -31,6 +33,7 @@ class ChatInputBar extends StatefulWidget {
     required this.onExportMarkdown,
     this.onSettingsChanged,
     this.allowAttachments = true,
+    this.asking = false,
     this.header,
     this.acrylic = false,
   });
@@ -38,8 +41,12 @@ class ChatInputBar extends StatefulWidget {
   final TextEditingController controller;
   final FocusNode focusNode;
 
-  /// Pinned above the field: the active agent's quota.
   final bool allowAttachments;
+
+  /// The agent waits on a question, which the text sent next answers.
+  final bool asking;
+
+  /// Pinned above the field: the active agent's quota.
   final Widget? header;
   final bool acrylic;
   final BackendClient backend;
@@ -64,6 +71,10 @@ class _InputBarState extends State<ChatInputBar> {
   bool _actionsOpen = false;
   bool _hasText = false;
   bool _isUploading = false;
+  // The slash commands whose name is being typed; empty closes the menu.
+  List<AgentCommand> _matches = const <AgentCommand>[];
+  List<AgentCommand> _commands = const <AgentCommand>[];
+  bool _typingCommand = false;
 
   @override
   void initState() {
@@ -81,6 +92,11 @@ class _InputBarState extends State<ChatInputBar> {
       _hasText = widget.controller.text.trim().isNotEmpty;
       widget.controller.addListener(_onTextChanged);
     }
+    if (oldWidget.agentKey != widget.agentKey) {
+      _commands = const <AgentCommand>[];
+      _matches = const <AgentCommand>[];
+      _typingCommand = false;
+    }
     // Hardware-keyboard targets should stay ready for the next prompt after a
     // turn finishes. On mobile we leave focus alone so the soft keyboard does
     // not reopen after every reply.
@@ -96,13 +112,57 @@ class _InputBarState extends State<ChatInputBar> {
     super.dispose();
   }
 
+  // What follows the slash while the text is nothing but a command's name.
+  static final RegExp _commandName = RegExp(r'^/(\S*)$');
+
   void _onTextChanged() {
+    _updateCommandMenu();
     final bool nextHasText = widget.controller.text.trim().isNotEmpty;
     if (nextHasText == _hasText && !(nextHasText && _actionsOpen)) return;
     setState(() {
       _hasText = nextHasText;
       if (nextHasText) _actionsOpen = false;
     });
+  }
+
+  void _updateCommandMenu() {
+    final String? typed =
+        _commandName.firstMatch(widget.controller.text)?.group(1);
+    if (typed == null) {
+      _typingCommand = false;
+      if (_matches.isNotEmpty) {
+        setState(() => _matches = const <AgentCommand>[]);
+      }
+      return;
+    }
+    if (!_typingCommand) {
+      _typingCommand = true;
+      unawaited(_loadCommands());
+    }
+    setState(() => _matches = matchCommands(_commands, typed));
+  }
+
+  // The list from last time shows until this one is there.
+  Future<void> _loadCommands() async {
+    final String agentKey = widget.agentKey;
+    try {
+      final List<AgentCommand> commands =
+          await widget.backend.fetchAgentCommands(agentKey);
+      if (!mounted || agentKey != widget.agentKey) return;
+      _commands = commands;
+      _updateCommandMenu();
+    } catch (_) {
+      // A command can still be typed out.
+    }
+  }
+
+  void _completeCommand(AgentCommand command) {
+    final String text = '/${command.name} ';
+    widget.controller.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    widget.focusNode.requestFocus();
   }
 
   void _onFocusChanged() {
@@ -212,9 +272,11 @@ class _InputBarState extends State<ChatInputBar> {
       focusNode: widget.focusNode,
       controller: widget.controller,
       enabled: true,
-      hintText: widget.isThinking
-          ? context.l10n.inputHintFollowUp
-          : context.l10n.inputHint,
+      hintText: widget.asking
+          ? context.l10n.inputHintAnswer
+          : widget.isThinking
+              ? context.l10n.inputHintFollowUp
+              : context.l10n.inputHint,
       onTap: _closeActions,
     );
     return ChatChromeSurface(
@@ -232,6 +294,8 @@ class _InputBarState extends State<ChatInputBar> {
             children: <Widget>[
               if (widget.header != null) widget.header!,
               if (_isUploading) const LinearProgressIndicator(minHeight: 2),
+              if (_matches.isNotEmpty)
+                _CommandMenu(commands: _matches, onSelected: _completeCommand),
               Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: <Widget>[
@@ -241,6 +305,9 @@ class _InputBarState extends State<ChatInputBar> {
                             bindings: <ShortcutActivator, VoidCallback>{
                               const SingleActivator(LogicalKeyboardKey.enter):
                                   _submitFromKeyboard,
+                              if (_matches.isNotEmpty)
+                                const SingleActivator(LogicalKeyboardKey.tab):
+                                    () => _completeCommand(_matches.first),
                             },
                             child: input,
                           )
@@ -305,6 +372,53 @@ class _InputBarState extends State<ChatInputBar> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The slash commands that match what is being typed. Tapping one, or Tab for
+/// the first, writes it into the field, ready for its arguments.
+class _CommandMenu extends StatelessWidget {
+  const _CommandMenu({required this.commands, required this.onSelected});
+
+  final List<AgentCommand> commands;
+  final void Function(AgentCommand command) onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    // Part of the field, so a tap here does not take its focus.
+    return TextFieldTapRegion(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 240),
+        child: ListView.builder(
+          shrinkWrap: true,
+          padding: const EdgeInsets.only(bottom: 8),
+          itemCount: commands.length,
+          itemBuilder: (BuildContext context, int index) {
+            final AgentCommand command = commands[index];
+            return ListTile(
+              dense: true,
+              visualDensity: VisualDensity.compact,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+              title: Text(
+                '/${command.name} ${command.argumentHint}'.trimRight(),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppTheme.mono(colors.onSurface).copyWith(fontSize: 13),
+              ),
+              subtitle: command.description.isEmpty
+                  ? null
+                  : Text(
+                      command.description,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+              onTap: () => onSelected(command),
+            );
+          },
         ),
       ),
     );

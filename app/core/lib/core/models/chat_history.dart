@@ -1,25 +1,42 @@
 import 'chat_message.dart';
 import 'group.dart';
 
+/// Work an agent still runs in the background after its reply ended.
+typedef AgentTask = ({String id, String description});
+
 class ChatHistory {
-  const ChatHistory({required this.messages, this.contextWindow});
+  const ChatHistory({
+    required this.messages,
+    this.contextWindow,
+    this.tasks = const <AgentTask>[],
+  });
 
   factory ChatHistory.fromJson(Map<String, Object?> json) {
     final List<Object?> raw = json['messages'] is List
         ? (json['messages'] as List).cast<Object?>()
         : const <Object?>[];
     final Object? window = json['contextWindow'];
+    final Object? tasks = json['tasks'];
     return ChatHistory(
       messages: raw
           .whereType<Map>()
           .map((Map item) => ChatMessage.fromJson(item.cast<String, Object?>()))
           .toList(growable: false),
       contextWindow: window is int && window > 0 ? window : null,
+      tasks: <AgentTask>[
+        if (tasks is List)
+          for (final Map task in tasks.whereType<Map>())
+            (
+              id: task['id'] as String? ?? '',
+              description: task['description'] as String? ?? '',
+            ),
+      ],
     );
   }
 
   final List<ChatMessage> messages;
   final int? contextWindow;
+  final List<AgentTask> tasks;
 }
 
 class ChatReply {

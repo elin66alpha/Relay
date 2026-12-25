@@ -36,7 +36,7 @@ keywords: 额度, 用量, quota, usage, 5 小时, 每周, 重置, 限额
 ## 注意
 
 - 查询可能读取并刷新主机上的 OAuth 访问令牌，但令牌值不会发给 App。
-- 查询不运行模型，不消耗额度。
+- 查询不运行模型，不消耗额度。Claude Code 每一轮也会带回额度数据，所以不查询也会更新。
 - Claude 和 Codex 默认开启保活，见[定时消息](scheduled-messages.md)。
 - Antigravity 没有运行中的对话时会运行一次 `agy -p /usage`，结果缓存五分钟。
 

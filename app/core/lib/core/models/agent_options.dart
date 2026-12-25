@@ -10,6 +10,7 @@ class AgentOption {
     required this.label,
     this.description,
     this.group,
+    this.noFast,
   });
 
   final String id;
@@ -19,6 +20,10 @@ class AgentOption {
   /// A model listed on a second page instead of the first: `paid` (Cursor
   /// models outside the plan) or `legacy` (replaced Claude/Codex models).
   final String? group;
+
+  /// Why this model cannot run in Fast mode here: `model` when it has none,
+  /// otherwise the account's reason. Null when it can.
+  final String? noFast;
 
   factory AgentOption.fromJson(Map<String, Object?> json) {
     return AgentOption(
@@ -30,8 +35,29 @@ class AgentOption {
       group: (json['group'] as String?)?.trim().isNotEmpty == true
           ? (json['group'] as String).trim()
           : null,
+      noFast: json['noFast'] as String?,
     );
   }
+}
+
+/// A slash command the agent takes in the current work directory.
+typedef AgentCommand = ({String name, String description, String argumentHint});
+
+/// The commands for what was typed after the slash: names that start with it,
+/// then names and then descriptions that contain it.
+List<AgentCommand> matchCommands(List<AgentCommand> commands, String typed) {
+  final String wanted = typed.toLowerCase();
+  int rank(AgentCommand command) {
+    final String name = command.name.toLowerCase();
+    if (name.startsWith(wanted)) return 0;
+    if (name.contains(wanted)) return 1;
+    return command.description.toLowerCase().contains(wanted) ? 2 : 3;
+  }
+
+  return <AgentCommand>[
+    for (int level = 0; level < 3; level++)
+      ...commands.where((AgentCommand command) => rank(command) == level),
+  ];
 }
 
 /// The selectable control groups. Fast mode and Ultracode are advertised through

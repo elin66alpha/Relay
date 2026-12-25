@@ -389,6 +389,9 @@ class AppStrings {
   String get sessionRunning => isZh ? '正在运行' : 'Running';
   String backgroundSessionFinished(String agent, String session) =>
       isZh ? '$agent · $session 已完成。' : '$agent · $session finished.';
+  String sessionNeedsAnswer(String agent, String session) => isZh
+      ? '$agent · $session 需要你回答。'
+      : '$agent · $session needs your answer.';
   String get deleteSession => isZh ? '删除会话' : 'Delete session';
   String get renameSession => isZh ? '重命名会话' : 'Rename session';
   String deleteSessionTitle(String name) =>
@@ -421,6 +424,13 @@ class AppStrings {
   String get agentFastMode => isZh ? '快速模式' : 'Fast mode';
   String get agentFastModeHint =>
       isZh ? '以更高用量或费用换取更快响应' : 'Faster responses with increased usage or cost';
+  String agentNoFast(String reason) => switch (reason) {
+        'model' => isZh ? '这个模型没有快速模式' : 'This model has no Fast mode',
+        'extra_usage_disabled' => isZh
+            ? '需要先在 Claude 账号里开启额外用量'
+            : 'Needs extra usage turned on for the Claude account',
+        _ => isZh ? '当前账号不能使用快速模式' : 'Not available for this account',
+      };
   String get agentUltracode => 'Ultracode';
   String get agentUltracodeHint => isZh
       ? '让 Claude 为较大的任务自动编排多个智能体，额度消耗明显更快。需要支持「极高」档的模型'
@@ -461,9 +471,25 @@ class AppStrings {
 
   String get retry => isZh ? '重试' : 'Retry';
   String get cancelled => isZh ? '已取消' : 'Cancelled';
+  String get turnFailed => isZh ? '出错停止' : 'Stopped with an error';
   String get inputHint => isZh ? '输入消息' : 'Message';
   String get inputHintFollowUp => isZh ? '输入跟进消息…' : 'Send a follow-up…';
+  String get inputHintAnswer => isZh ? '输入你的回答…' : 'Type your own answer…';
+  String get askHint =>
+      isZh ? '也可以在下方输入你自己的回答。' : 'Or type your own answer below.';
+  String get askPlan =>
+      isZh ? '按这个计划执行？选择权限：' : 'Carry out this plan? Pick a permission:';
+  String get askPlanHint => isZh
+      ? '要修改计划，在下方输入你的意见。'
+      : 'To change the plan, type what you want below.';
   String get queuedFollowUp => isZh ? '排队中' : 'Queued';
+  String get sendNow => isZh ? '立即发送' : 'Send now';
+  String get turnEnding => isZh
+      ? '这一轮正在结束，消息会在结束后自动发送。'
+      : 'This turn is ending. Your message goes out right after it.';
+  String get backgroundTasks => isZh ? '后台任务' : 'Background tasks';
+  String get noBackgroundTasks =>
+      isZh ? '没有正在运行的后台任务。' : 'No background tasks are running.';
   String agentProgressUpdates(int count) => isZh
       ? '思索过程 · $count 条'
       : 'Thinking · $count ${count == 1 ? 'update' : 'updates'}';

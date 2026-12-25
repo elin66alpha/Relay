@@ -2,8 +2,8 @@
 title: Claude Code
 category: 智能体
 order: 420
-summary: 登录、权限档位、后台任务、压缩对话、额度与保活。
-keywords: claude, anthropic, claude code, oauth, keepalive, 保活, compact
+summary: 登录、权限档位、提问、后台任务、斜杠命令、额度与保活。
+keywords: claude, anthropic, claude code, oauth, keepalive, 保活, compact, 斜杠命令, slash command, 后台任务
 ---
 
 ## 准备
@@ -15,16 +15,28 @@ keywords: claude, anthropic, claude code, oauth, keepalive, 保活, compact
 | 控制 | 说明 |
 |---|---|
 | 模型 | 主模型在第一页，旧版本在「旧版模型」页 |
-| 思考强度 | 默认「高」 |
+| 思考强度 | 默认「中」 |
 | Ultracode | 默认关闭；思考页上的开关，见[模型、思考强度、权限与快速模式](agent-controls.md) |
-| 权限 | 完全自动（跳过所有检查）、自动接受编辑（默认；其他工具在非交互模式下可能被拦）、仅规划（只读） |
-| 快速模式 | 默认关闭 |
+| 权限 | 完全自动 Bypass（默认，跳过所有检查）、自动 Auto（Claude 逐个检查操作并拒绝有风险的）、自动接受编辑（拒绝需要批准的命令）、仅规划（只读） |
+| 快速模式 | 默认关闭；部分模型和账号不可用，开关上会写明原因 |
 
-改任何设置都会重启这个对话的进程并恢复同一对话，所以下一轮会稍慢。
+已经保存过设置的对话保持原样，新会话复制创建它时所在会话的设置。改动从下一轮生效，见[设置何时生效](agent-controls.md)。
+
+## 提问与计划
+
+Claude Code 可以在一轮中间向你提问，或请你确认计划，见[回答提问与确认计划](questions-and-plans.md)。
+
+## 斜杠命令
+
+在输入框输入 `/`，会列出 Claude Code 在这个工作区提供的命令：自带的、你的、项目的和插件的。继续输入可以筛选；点一条，或按 Tab 选第一条，命令会填进输入框，补上需要的内容后再发送。
 
 ## 进程与空闲
 
 默认最多保留 3 个 Claude 进程，空闲 15 分钟关闭（`RELAY_CLAUDE_MAX_LIVE`、`RELAY_CLAUDE_IDLE_MS`）。还有后台任务（后台子智能体、Monitor、后台 shell）在跑的进程不会因为空闲被关闭。
+
+## 后台任务
+
+有这类任务在跑时，输入框上方右侧会显示数量。点开是任务列表，点某一条旁边的「停止」只结束那一条。
 
 ## 后台回复
 

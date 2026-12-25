@@ -31,6 +31,16 @@ require.cache[discoveryPath] = {
       if (agentKey === 'hermes') {
         return [{ id: 'default', label: 'deepseek-v4-flash', description: 'deepseek' }];
       }
+      // The shape parseClaudeCatalog produces.
+      if (agentKey === 'claude') {
+        const efforts = [{ id: 'low', label: 'Low' }, { id: 'medium', label: 'Medium' }];
+        return [
+          { id: 'claude-opus-5-6', label: 'Opus 5.6', auto: true, efforts, noFast: 'model' },
+          { id: 'claude-haiku-5-5', label: 'Haiku 5.5', auto: true, efforts },
+          { id: 'claude-opus-5-5', label: 'Opus 5.5', auto: true, efforts },
+          { id: 'claude-haiku-4-5', label: 'Haiku 4.5', auto: false, efforts: [] },
+        ];
+      }
       if (agentKey !== 'codex') return null;
       return [
         {
@@ -201,14 +211,13 @@ test('the model list groups Cursor models outside the plan and replaced models',
     'grok-4.7': undefined,
     'claude-opus-4-5': 'paid',
   });
-  // Claude falls back to its static list here: only the newest of each family
-  // in the newest generation stays on the first page.
+  // Only the newest of each family in the newest generation stays on the first
+  // page.
   assert.deepEqual(groupOf('claude'), {
-    'claude-opus-4-8': undefined,
-    'claude-opus-4-7': 'legacy',
-    'claude-opus-4-6': 'legacy',
-    'claude-sonnet-4-6': undefined,
-    'claude-haiku-4-5': undefined,
+    'claude-opus-5-6': undefined,
+    'claude-haiku-5-5': undefined,
+    'claude-opus-5-5': 'legacy',
+    'claude-haiku-4-5': 'legacy',
   });
   // Ids without a version shape are never called legacy.
   assert.ok(describeAgent('codex').model.every((m) => m.group === undefined));
@@ -220,4 +229,17 @@ test('Hermes shows its configured model and never sends it as a switch', () => {
   assert.equal(hermes.defaults.model, 'default');
   assert.equal(acpSessionOptions('hermes', {}).modelId, null);
   assert.equal(acpSessionOptions('hermes', { model: 'default' }).modelId, null);
+});
+
+test('Claude follows what the CLI says about the chosen model', () => {
+  const catalog = describeAgent('claude');
+  assert.equal(catalog.defaults.model, 'claude-opus-5-6');
+  assert.deepEqual(catalog.model.map((model) => model.noFast), ['model', undefined, undefined, undefined]);
+  assert.deepEqual(catalog.effortByModel['claude-haiku-4-5'], []);
+
+  // A model without Auto gets the stricter tier, never the wider default.
+  const settings = (model) => normalizeSettings('claude', { model, permission: 'auto', effort: 'low' });
+  assert.equal(settings('claude-haiku-5-5').permission, 'auto');
+  assert.equal(settings('claude-haiku-4-5').permission, 'acceptEdits');
+  assert.equal(settings('claude-haiku-4-5').effort, undefined);
 });

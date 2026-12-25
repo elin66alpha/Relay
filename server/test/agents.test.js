@@ -91,20 +91,33 @@ beforeEach(() => {
   }
 });
 
+const streamed = (event, extra) => ({ type: 'stream_event', event, ...extra });
+const responseStart = (id, extra) => streamed({ type: 'message_start', message: { id } }, extra);
+const token = (text, extra) =>
+  streamed({ type: 'content_block_delta', delta: { type: 'text_delta', text } }, extra);
+const finished = (id, text, extra) =>
+  ({ type: 'assistant', message: { id, content: [{ type: 'text', text }] }, ...extra });
+
 const cases = [
   {
     agent: 'claude',
-    settings: { model: 'claude-sonnet-4-6', effort: 'low', permission: 'plan', fast: 'on' },
+    settings: { model: 'claude-sonnet-5-6', effort: 'low', permission: 'plan', fast: 'on' },
     options: {
       sdkOptions: {
-        model: 'claude-sonnet-4-6', effort: 'low', permissionMode: 'plan',
+        model: 'claude-sonnet-5-6', effort: 'low', permissionMode: 'plan',
         settings: { fastMode: true, ultracode: false },
       },
     },
     messages: [
-      { type: 'assistant', message: { id: 'first', content: [{ type: 'text', text: 'Checking' }] } },
-      { type: 'assistant', message: { id: 'first', content: [{ type: 'text', text: 'Checking files' }] } },
-      { type: 'assistant', message: { id: 'last', content: [{ type: 'text', text: 'Done' }] } },
+      responseStart('first'),
+      token('Checking'),
+      token(' files'),
+      // The finished block repeats what was streamed.
+      finished('first', 'Checking files'),
+      responseStart('sub', { parent_tool_use_id: 'tool' }),
+      token('a subagent at work', { parent_tool_use_id: 'tool' }),
+      // Never streamed: Claude Code wrote it itself.
+      finished('last', 'Done'),
     ],
     reply: 'Done',
   },
@@ -546,4 +559,186 @@ test('an isolated install starts no agent outside its workspace', async () => {
     if (prev === undefined) delete process.env.RELAY_WORKSPACE_ROOT;
     else process.env.RELAY_WORKSPACE_ROOT = prev;
   }
+});
+
+// --- Claude: failures, questions and plans ----------------------------------
+
+// Runs one Claude turn against `turn(call)`, which plays the session.
+async function claudeTurn(turn, { settings, onAsk, prior } = {}) {
+  const sessionKey = 'claude-turn';
+  if (prior) sessions[sessionKey] = { id: prior };
+  const events = [];
+  pools.claude.send = async (call) => ({ sessionId: 'live', stderr: '', result: await turn(call) });
+  const text = runAgent('claude', 'hello', (event) => events.push(event), {
+    workdir: '/tmp/runner-work', settings, sessionKey, onAsk,
+  });
+  return { text: await text.catch((error) => error), events, saved: sessions[sessionKey] };
+}
+
+const lines = (events) => events.filter((event) => event.type === 'progress').map((event) => event.line);
+const written = (events) => events.filter((event) => event.type === 'delta').map((event) => event.text);
+const failure = (result, extra) => ({ subtype: 'success', is_error: true, result, ...extra });
+
+test('a failed Claude turn is raised, keeps the conversation and names the reason', async () => {
+  const overloaded = await claudeTurn((call) => {
+    call.onMessage(finished('m1', 'API Error: Overloaded', { error: 'overloaded', session_id: 'live' }));
+    return failure('API Error: Overloaded');
+  });
+  assert.equal(overloaded.text.message, 'API Error: Overloaded');
+  assert.deepEqual(written(overloaded.events), [], 'the error is not something Claude said');
+  assert.deepEqual(overloaded.saved, { id: 'live' });
+
+  const cut = await claudeTurn(() => ({
+    subtype: 'error_during_execution', is_error: true, errors: ['[ede_diagnostic] x', 'Tool crashed'],
+  }));
+  assert.equal(cut.text.message, 'Tool crashed');
+
+  const timedOut = await claudeTurn(() => ({ subtype: 'timeout', is_error: true, result: 'Timed out' }));
+  assert.equal(timedOut.text.message, 'Timed out');
+});
+
+test('a login Claude rejects asks for a new one, whatever the message says', async () => {
+  const { text } = await claudeTurn((call) => {
+    const message = 'Failed to authenticate. API Error: 401 OAuth access token is invalid.';
+    call.onMessage(finished('m1', message, { error: 'authentication_failed' }));
+    return failure(message);
+  });
+  assert.ok(text instanceof AgentAuthError);
+});
+
+test('a conversation the CLI no longer has starts over', async () => {
+  const resumed = [];
+  const { text, saved } = await claudeTurn((call) => {
+    resumed.push(call.resumeId);
+    return resumed.length === 1
+      ? { subtype: 'error_during_execution', is_error: true, errors: ['No conversation found with session ID: gone'] }
+      : { subtype: 'success', result: 'Hi' };
+  }, { prior: 'gone' });
+  assert.equal(text, 'Hi');
+  assert.deepEqual(resumed, ['gone', null]);
+  assert.deepEqual(saved, { id: 'live' });
+});
+
+// Asks what the running turn would, the way the session pool does.
+const askHost = (call, name, input, extra) =>
+  call.canUseTool(name, input, { signal: null, background: false, deliver: call.onMessage, ...extra });
+
+test('a command the tier does not allow is refused and named; full bypass allows it', async () => {
+  const command = { command: 'mv a b' };
+  let answer;
+  const refused = await claudeTurn(async (call) => {
+    answer = await askHost(call, 'Bash', command);
+    call.onMessage({ type: 'system', subtype: 'permission_denied', tool_name: 'Bash', decision_reason: 'risky' });
+    return { subtype: 'success', result: 'ok' };
+  }, { settings: { permission: 'acceptEdits' } });
+  assert.equal(answer.behavior, 'deny');
+  assert.deepEqual(lines(refused.events), ['Blocked (needs approval): Bash: mv a b', 'Blocked: Bash (risky)']);
+
+  await claudeTurn(async (call) => {
+    answer = await askHost(call, 'Bash', command);
+    return { subtype: 'success', result: 'ok' };
+  }, { settings: { permission: 'bypass' } });
+  assert.deepEqual(answer, { behavior: 'allow', updatedInput: command });
+});
+
+const question = {
+  questions: [
+    { header: 'Color', question: 'Which color?', options: [{ label: 'Red', description: 'warm', preview: 'x' }] },
+    { header: 'Sizes', question: 'Which sizes?', multiSelect: true, options: [{ label: 'S' }, { label: 'L' }] },
+  ],
+};
+
+test('a question goes to the user and the answer to Claude and into the reply', async () => {
+  const answers = [{ choices: [['Red'], ['S', 'L']] }, { text: 'Blue, please' }, null];
+  const asked = [];
+  const got = [];
+  const { events } = await claudeTurn(async (call) => {
+    for (let i = 0; i < 3; i += 1) got.push(await askHost(call, 'AskUserQuestion', question));
+    got.push(await askHost(call, 'AskUserQuestion', question, { background: true }));
+    return { subtype: 'success', result: 'ok' };
+  }, {
+    onAsk: async (ask) => {
+      asked.push(ask);
+      return answers.shift();
+    },
+  });
+  assert.equal(asked.length, 3, 'nobody watches a turn Claude started on its own');
+  assert.deepEqual(asked[0], {
+    kind: 'question',
+    questions: [
+      { header: 'Color', question: 'Which color?', multiSelect: false, options: [{ label: 'Red', description: 'warm' }] },
+      {
+        header: 'Sizes', question: 'Which sizes?', multiSelect: true,
+        options: [{ label: 'S', description: undefined }, { label: 'L', description: undefined }],
+      },
+    ],
+  });
+  assert.deepEqual(got[0], {
+    behavior: 'allow',
+    updatedInput: { ...question, answers: { 'Which color?': 'Red', 'Which sizes?': 'S, L' } },
+  });
+  assert.match(got[1].message, /in their own words: Blue, please$/);
+  assert.match(got[2].message, /^Nobody is here/);
+  assert.match(got[3].message, /^Nobody is here/);
+  assert.deepEqual(written(events), [
+    '> Which color?\n> **Red**\n> Which sizes?\n> **S, L**',
+    '> Which color?\n> Which sizes?\n> **Blue, please**',
+  ]);
+});
+
+test('an approved plan runs on the chosen tier, also without the bypass acknowledgement', async () => {
+  const approve = (label) => async ({ kind, questions }) => {
+    assert.equal(kind, 'plan');
+    assert.deepEqual(questions[0].options.map((option) => option.id), ['bypass', 'auto', 'acceptEdits']);
+    return { choices: [[label]] };
+  };
+  const run = (onAsk, permission = 'plan') => {
+    const got = [];
+    return claudeTurn(async (call) => {
+      got.push(await askHost(call, 'ExitPlanMode', { plan: '# Plan' }));
+      got.push(await askHost(call, 'Bash', { command: 'ls' }));
+      return { subtype: 'success', result: 'ok' };
+    }, { settings: { permission }, onAsk }).then(({ events }) => ({ got, events }));
+  };
+
+  const auto = await run(approve('Auto'));
+  assert.equal(auto.got[0].updatedPermissions[0].mode, 'auto');
+  assert.equal(auto.got[1].behavior, 'deny');
+  assert.deepEqual(written(auto.events), ['# Plan', '> **Auto**']);
+  assert.deepEqual(auto.events.filter((event) => event.type === 'permission'), [{ type: 'permission', id: 'auto' }]);
+
+  const bypass = await run(approve('Bypass (full auto)'));
+  assert.equal(bypass.got[0].updatedPermissions[0].mode, 'acceptEdits');
+  assert.equal(bypass.got[1].behavior, 'allow', 'the rest of the turn is approved here');
+
+  const changed = await run(async () => ({ text: 'Use Rust' }));
+  assert.match(changed.got[0].message, /plan changed: Use Rust$/);
+  const unanswered = await run(async () => null);
+  assert.match(unanswered.got[0].message, /^The plan has been shown/);
+  assert.equal(unanswered.got[1].behavior, 'deny');
+  // Planning on its own in a chat that needs no approval holds nothing up.
+  const own = await run(undefined, 'bypass');
+  assert.equal(own.got[0].updatedPermissions[0].mode, 'bypassPermissions');
+});
+
+test('the command list leaves out what Relay does itself and is asked for once', async () => {
+  let asked = 0;
+  pools.claude.inspect = async () => {
+    asked += 1;
+    if (asked === 1) throw new Error('no answer');
+    return {
+      commands: [
+        { name: 'model', description: 'Set the model' },
+        { name: '__internal' },
+        { name: 'review', description: `Review\n${'x'.repeat(300)}`, argumentHint: '<pr>' },
+      ],
+    };
+  };
+  await assert.rejects(agents.agentCommands('claude', '/w'), /no answer/);
+  const list = await agents.agentCommands('claude', '/w');
+  assert.deepEqual(list.map(({ name, argumentHint }) => [name, argumentHint]), [['review', '<pr>']]);
+  assert.ok(list[0].description.length < 200 && !list[0].description.includes('\n'));
+  await agents.agentCommands('claude', '/w');
+  assert.equal(asked, 2, 'a failure is asked again, an answer is kept');
+  assert.deepEqual(await agents.agentCommands('codex', '/w'), []);
 });

@@ -943,9 +943,9 @@ class DemoHttpClient extends http.BaseClient {
       };
     }
     return const <String, String>{
-      'model': 'claude-opus-4-8',
-      'effort': 'high',
-      'permission': 'acceptEdits',
+      'model': 'claude-opus-5-6',
+      'effort': 'medium',
+      'permission': 'bypass',
       'fast': 'off',
       'ultracode': 'off',
     };
@@ -1013,9 +1013,9 @@ class DemoHttpClient extends http.BaseClient {
         'ok': true,
         'agent': 'claude',
         'defaults': <String, String>{
-          'model': 'claude-opus-4-8',
-          'effort': 'high',
-          'permission': 'acceptEdits',
+          'model': 'claude-opus-5-6',
+          'effort': 'medium',
+          'permission': 'bypass',
           'fast': 'off',
           'ultracode': 'off',
         },
@@ -1027,9 +1027,14 @@ class DemoHttpClient extends http.BaseClient {
           'ultracode': true,
         },
         'model': <Map<String, Object?>>[
-          <String, Object?>{'id': 'claude-opus-4-8', 'label': 'Opus 4.8'},
-          <String, Object?>{'id': 'claude-sonnet-4-6', 'label': 'Sonnet 4.6'},
-          <String, Object?>{'id': 'claude-haiku-4-5', 'label': 'Haiku 4.5'},
+          <String, Object?>{
+            'id': 'claude-opus-5-6',
+            'label': 'Opus 5.6',
+            'noFast': 'model',
+          },
+          <String, Object?>{'id': 'claude-sonnet-5-6', 'label': 'Sonnet 5.6'},
+          <String, Object?>{'id': 'claude-fable-5-2', 'label': 'Fable 5.2'},
+          <String, Object?>{'id': 'claude-haiku-5-5', 'label': 'Haiku 5.5'},
         ],
         'effort': <Map<String, Object?>>[
           <String, Object?>{'id': 'low', 'label': 'Low'},
@@ -1047,9 +1052,15 @@ class DemoHttpClient extends http.BaseClient {
             'description': 'Skip all permission checks.',
           },
           <String, Object?>{
+            'id': 'auto',
+            'label': 'Auto',
+            'description': 'Claude checks each action and refuses risky ones.',
+          },
+          <String, Object?>{
             'id': 'acceptEdits',
             'label': 'Auto-accept edits',
-            'description': 'Auto-approve file edits.',
+            'description':
+                'Auto-approve file edits; refuse commands that need approval.',
           },
           <String, Object?>{
             'id': 'plan',

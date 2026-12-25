@@ -19,7 +19,7 @@ The page lists the main models first; a link at the bottom opens a second page:
 - **Legacy models** (Claude Code, Codex): older versions, still selectable.
 - **Models that need a payment method** (Cursor): models outside the Cursor plan's included usage (anything but Auto, Grok and Composer), which bill prepaid usage from the first request.
 
-OpenCode lists the models OpenCode offers on the host, including providers you configured there; Hermes shows only the one model configured on the host. The CLI on the host decides which models exist; they refresh after a CLI update.
+OpenCode lists the models OpenCode offers on the host, including providers you configured there; Hermes shows only the one model configured on the host. The CLI on the host decides which models exist and which effort levels each has; they refresh after a CLI update.
 
 ## Effort
 
@@ -36,24 +36,24 @@ The Effort page for Claude Code starts with an **Ultracode** switch, off by defa
 
 ## Permission
 
-Relay has no per-request approval screen, so the permission tier decides what an agent does when an action needs approval.
+Relay has no per-request approval screen, so the permission tier decides what an agent does when an action needs approval. What Claude Code was refused shows as `Blocked` among the reply's steps.
 
 | Agent | Tiers |
 |---|---|
-| Claude Code | Bypass (skips every check), Auto-accept edits (default), Plan only (read-only) |
+| Claude Code | Bypass (default; skips every check), Auto (Claude checks each action and refuses risky ones), Auto-accept edits (refuses commands that need approval), Plan only (read-only, then [asks you to approve the plan](questions-and-plans.md)) |
 | Codex | Workspace write (default; network and other paths blocked), Read only, Full access (no sandbox) |
 | Cursor | Bypass (default), Plan only (read-only), Ask only (read-only) |
 | OpenCode | Bypass (default), Ask (anything needing approval is refused) |
 | Hermes | Auto-approve yolo (default), Cautious (refuses anything needing approval) |
 | Antigravity | Cautious (default, refuses requests needing approval), Auto-approve |
 
-An [isolated install](file-access-mode.md) does not offer the Bypass / Full access / Auto-approve tier.
+An [isolated install](file-access-mode.md) does not offer the Bypass / Full access / Auto-approve tier, nor Claude Code's Auto; Claude Code starts on Auto-accept edits there.
 
 Pick by task: a read-only tier when you only want to look at code, an editing tier when you want changes.
 
 ## Fast mode
 
-Claude Code, Codex and Cursor offer Fast mode, off by default. It trades higher usage or cost for faster responses, and depends on the model, CLI version and account. It appears only in solo chat.
+Claude Code, Codex and Cursor offer Fast mode, off by default. It trades higher usage or cost for faster responses, and depends on the model, CLI version and account. It appears only in solo chat. For Claude Code the switch is off with a reason when the model or the account does not have it.
 
 ## Update CLI
 
@@ -61,7 +61,7 @@ The last button in the row, **Update CLI**, runs that CLI's self-update on the b
 
 ## When settings take effect
 
-- Claude Code: a change restarts its process and resumes the same conversation.
+- Claude Code: applies from the next turn, without a restart. A change to or from Bypass, or turning on Ultracode under Auto-accept edits, restarts its process and resumes the same conversation; running background tasks end.
 - Codex: model, effort and Fast mode apply per turn; changing the sandbox reopens the conversation.
 - Cursor: each combination runs in its own process, and switching resumes the conversation in the matching one. Relay uses its own Cursor config directory, so the host's `~/.cursor` defaults never change.
 - OpenCode, Hermes: apply directly, without a restart.

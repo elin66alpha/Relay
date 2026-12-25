@@ -16,6 +16,7 @@ process.env.RELAY_REPORTED_MODELS_FILE = reportedFile;
 const {
   discoverModels,
   hermesModelOptions,
+  parseClaudeCatalog,
   parseCodexCatalog,
   parseOpenCodeModels,
   parseAgyModels,
@@ -45,6 +46,32 @@ test('OpenCode lists every provider/model line and Hermes its configured model',
     { id: 'default', label: 'deepseek-v4-flash', description: 'deepseek' },
   ]);
   assert.deepEqual(hermesModelOptions('', 'deepseek'), []);
+});
+
+test('Claude lists each model once under its full id, with what it supports', () => {
+  const all = { supportsEffort: true, supportsAutoMode: true, supportedEffortLevels: ['low', 'xhigh'] };
+  const rows = [
+    { value: 'default', resolvedModel: 'claude-opus-5-6', displayName: 'Default (recommended)', ...all },
+    { value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus 5.6', ...all },
+    { value: 'fable', resolvedModel: 'claude-fable-5-2', displayName: 'Fable', ...all, supportsFastMode: true },
+    { value: 'claude-haiku-4-5', resolvedModel: 'claude-haiku-4-5-20251001', displayName: 'Haiku 4.5' },
+    { value: 'custom/model', displayName: 'My gateway model', ...all },
+    null,
+  ];
+  const efforts = [{ id: 'low', label: 'Low' }, { id: 'xhigh', label: 'Extra high' }];
+  assert.deepEqual(parseClaudeCatalog({ models: rows, fastOff: 'extra_usage_disabled' }), [
+    { id: 'claude-opus-5-6', label: 'Opus 5.6', auto: true, efforts, noFast: 'model' },
+    { id: 'claude-fable-5-2', label: 'Fable 5.2', auto: true, efforts, noFast: 'extra_usage_disabled' },
+    { id: 'claude-haiku-4-5', label: 'Haiku 4.5', auto: false, efforts: [], noFast: 'model' },
+    { id: 'custom/model', label: 'My gateway model', auto: true, efforts, noFast: 'model' },
+  ]);
+  // A check that did not finish says nothing about the account.
+  assert.equal(parseClaudeCatalog({ models: rows, fastOff: 'pending' })[1].noFast, undefined);
+  // A CLI that reports neither leaves both open.
+  assert.deepEqual(parseClaudeCatalog({ models: [{ value: 'claude-opus-4-1' }] }), [
+    { id: 'claude-opus-4-1', label: 'Opus 4.1', auto: false },
+  ]);
+  assert.deepEqual(parseClaudeCatalog({}), []);
 });
 
 test('Cursor catalog keeps model, effort and fast, and survives on disk', () => {

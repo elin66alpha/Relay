@@ -749,12 +749,14 @@ class MessageStatus extends StatelessWidget {
           color: color.withValues(alpha: 0.68),
         ),
         const SizedBox(width: 5),
-        Text(
-          text,
-          style: TextStyle(
-            color: color.withValues(alpha: 0.72),
-            fontSize: 12,
-            height: 1.2,
+        Flexible(
+          child: Text(
+            text,
+            style: TextStyle(
+              color: color.withValues(alpha: 0.72),
+              fontSize: 12,
+              height: 1.2,
+            ),
           ),
         ),
       ],

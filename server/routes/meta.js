@@ -30,6 +30,7 @@ module.exports = function createMetaRouter(ctx) {
     TIMEOUT_MS,
     WEB_BUILD_DIR,
     activeRequests,
+    agentCommands,
     agentRequiredError,
     backendVersion,
     bearerToken,
@@ -208,6 +209,22 @@ module.exports = function createMetaRouter(ctx) {
     // Answers with the catalog it has; a refresh lands by the next open.
     refreshAgentModels(agent.key);
     return res.json({ ok: true, ...describeAgent(agent.key) });
+  });
+
+  // The slash commands an agent takes in the request's work directory; empty for
+  // an agent that publishes none.
+  router.get('/api/agent-commands', async (req, res) => {
+    const scope = settingsScope(req, res, {
+      agentFrom: 'query',
+      sessionId: req.query.sessionId,
+    });
+    if (!scope) return undefined;
+    try {
+      const commands = await agentCommands(scope.agent.key, scope.workdir);
+      return res.json({ ok: true, agent: scope.agent.key, commands });
+    } catch (err) {
+      return res.status(502).json({ error: `could not list the commands: ${err.message}` });
+    }
   });
 
   // Settings belong to one chat session. A request without a sessionId (an

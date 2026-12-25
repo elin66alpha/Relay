@@ -404,6 +404,8 @@ class BackendClient {
       'sessionId': sessionId,
       'prompt': prompt,
       'requestId': requestId,
+      // This client shows the agent's questions, so the agent may ask them.
+      'interactive': true,
     });
 
     try {
@@ -505,6 +507,51 @@ class BackendClient {
       '/api/chat/cancel',
       body: <String, Object?>{'requestId': requestId},
       timeout: const Duration(seconds: 10),
+    );
+  }
+
+  /// Answers the question a turn waits on, with the picked labels of each
+  /// question or in the user's own words.
+  Future<void> answerAsk({
+    required String requestId,
+    required String askId,
+    List<List<String>>? choices,
+    String? text,
+  }) async {
+    await _requestJson(
+      'POST',
+      '/api/chat/answer',
+      body: <String, Object?>{
+        'requestId': requestId,
+        'askId': askId,
+        if (choices != null) 'choices': choices,
+        if (text != null) 'text': text,
+      },
+    );
+  }
+
+  /// Adds a message to the turn that is running.
+  Future<void> steerMessage(String requestId, String prompt) async {
+    await _requestJson(
+      'POST',
+      '/api/chat/steer',
+      body: <String, Object?>{'requestId': requestId, 'prompt': prompt},
+    );
+  }
+
+  Future<void> stopTask({
+    required String agentKey,
+    required String sessionId,
+    required String taskId,
+  }) async {
+    await _requestJson(
+      'POST',
+      '/api/chat/tasks/stop',
+      body: <String, Object?>{
+        'agent': agentKey,
+        'sessionId': sessionId,
+        'taskId': taskId,
+      },
     );
   }
 
@@ -1076,6 +1123,24 @@ class BackendClient {
     return AgentSettings.fromJson(
       (decoded['settings'] as Map).cast<String, Object?>(),
     );
+  }
+
+  /// The slash commands the agent takes in the current work directory.
+  Future<List<AgentCommand>> fetchAgentCommands(String agentKey) async {
+    final Object? decoded = await _requestJson(
+      'GET',
+      '/api/agent-commands?agent=${Uri.encodeQueryComponent(agentKey)}',
+    );
+    final Object? commands = decoded is Map ? decoded['commands'] : null;
+    return <AgentCommand>[
+      if (commands is List)
+        for (final Map command in commands.whereType<Map>())
+          (
+            name: command['name'] as String? ?? '',
+            description: command['description'] as String? ?? '',
+            argumentHint: command['argumentHint'] as String? ?? '',
+          ),
+    ];
   }
 
   /// Installed CLI version string for the agent (for the model page label).

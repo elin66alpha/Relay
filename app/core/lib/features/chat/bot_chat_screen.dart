@@ -16,6 +16,7 @@ import '../../core/platform/platform_capabilities.dart';
 import '../../core/i18n/app_strings.dart';
 import '../../core/settings/app_settings_controller.dart';
 import '../../core/settings/wallpaper.dart';
+import '../../core/theme/app_theme.dart';
 import '../../core/util/error_text.dart';
 import '../settings/app_settings_screen.dart';
 import '../settings/update_check.dart';
@@ -121,8 +122,10 @@ class _BotChatScreenState extends State<BotChatScreen>
     if (state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused) {
       _wasBackgrounded = true;
+      widget.chatController.appHidden = true;
     } else if (state == AppLifecycleState.resumed && _wasBackgrounded) {
       _wasBackgrounded = false;
+      widget.chatController.appHidden = false;
       widget.chatController.onAppResumed();
     }
   }
@@ -237,6 +240,49 @@ class _BotChatScreenState extends State<BotChatScreen>
     final String text = _input.text;
     _input.clear();
     await widget.chatController.sendUserText(text);
+  }
+
+  void _showError(Object err) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(friendlyErrorText(context.l10n, err))),
+    );
+  }
+
+  Future<void> _answer(ChatMessage message, List<List<String>> choices) async {
+    try {
+      await widget.chatController.answerAsk(message, choices: choices);
+    } catch (err) {
+      _showError(err);
+    }
+  }
+
+  Future<void> _sendQueuedNow(ChatMessage message) async {
+    try {
+      await widget.chatController.steerQueued(message);
+    } on BackendException catch (err) {
+      if (err.code != 'NOT_STEERABLE' && err.code != 'REQUEST_NOT_FOUND') {
+        _showError(err);
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(context.l10n.turnEnding)),
+        );
+      }
+    }
+  }
+
+  void _showTasks() {
+    unawaited(widget.chatController.refreshTasks().catchError(_showError));
+    unawaited(
+      showModalBottomSheet<void>(
+        context: context,
+        builder: (BuildContext context) => _TaskSheet(
+          chatController: widget.chatController,
+          onStop: (AgentTask task) =>
+              widget.chatController.stopTask(task).catchError(_showError),
+        ),
+      ),
+    );
   }
 
   Future<void> _sendCompact() async {
@@ -672,6 +718,8 @@ class _BotChatScreenState extends State<BotChatScreen>
                                 }
                                 final bool highlighted =
                                     message.id == _highlightMessageId;
+                                final bool queued =
+                                    widget.chatController.isQueued(message);
                                 final Widget bubble = BotMessageBubble(
                                   message: message,
                                   agentKey: agent.key,
@@ -694,8 +742,9 @@ class _BotChatScreenState extends State<BotChatScreen>
                                   cancelled: widget.chatController.isCancelled(
                                     message,
                                   ),
-                                  queued:
-                                      widget.chatController.isQueued(message),
+                                  failed:
+                                      widget.chatController.isFailed(message),
+                                  queued: queued,
                                   progressLines: widget.chatController
                                       .progressLinesFor(message),
                                   onRetry: () =>
@@ -711,6 +760,12 @@ class _BotChatScreenState extends State<BotChatScreen>
                                   },
                                   onCancelQueued: () => widget.chatController
                                       .cancelQueued(message),
+                                  onSendNow:
+                                      queued && widget.chatController.canSteer
+                                          ? () => _sendQueuedNow(message)
+                                          : null,
+                                  onAnswer: (List<List<String>> choices) =>
+                                      _answer(message, choices),
                                   onOptionSelected: (String option) => widget
                                       .chatController
                                       .sendUserText(option),
@@ -774,6 +829,11 @@ class _BotChatScreenState extends State<BotChatScreen>
                                       )
                                     : const SizedBox.shrink(),
                               ),
+                              if (widget.chatController.tasks.isNotEmpty)
+                                _TasksButton(
+                                  count: widget.chatController.tasks.length,
+                                  onPressed: _showTasks,
+                                ),
                               if (contextMeterSupports(agentKey))
                                 ContextMeter(usage: contextUsage),
                             ],
@@ -785,6 +845,7 @@ class _BotChatScreenState extends State<BotChatScreen>
                           ),
                           isThinking: widget.chatController.isThinking,
                           isCancelling: widget.chatController.isCancelling,
+                          asking: widget.chatController.isAsking,
                           onSend: _send,
                           onCancel: widget.chatController.cancelActiveTurn,
                           onClear: _confirmClearHistory,
@@ -814,6 +875,90 @@ class _BotChatScreenState extends State<BotChatScreen>
       backend: widget.chatController.backend,
       workdir: widget.chatController.activeWorkdir,
       onSetWorkdir: widget.chatController.setWorkdir,
+    );
+  }
+}
+
+/// How many tasks the agent still runs in the background, next to the context
+/// meter. Shown only while there are any.
+class _TasksButton extends StatelessWidget {
+  const _TasksButton({required this.count, required this.onPressed});
+
+  final int count;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color color = Theme.of(context).colorScheme.primary;
+    return Padding(
+      // Matches ContextMeter's padding so both sit on one baseline.
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Tooltip(
+        message: context.l10n.backgroundTasks,
+        child: InkWell(
+          onTap: onPressed,
+          borderRadius: BorderRadius.circular(6),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(Icons.pending_actions_rounded, size: 15, color: color),
+                const SizedBox(width: 4),
+                Text(
+                  '$count',
+                  style: AppTheme.mono(color)
+                      .copyWith(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The background tasks of the open conversation, each with a Stop button.
+class _TaskSheet extends StatelessWidget {
+  const _TaskSheet({required this.chatController, required this.onStop});
+
+  final BotChatController chatController;
+  final Future<void> Function(AgentTask task) onStop;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: ListenableBuilder(
+        listenable: chatController,
+        builder: (BuildContext context, Widget? _) {
+          final List<AgentTask> tasks = chatController.tasks;
+          return ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            children: <Widget>[
+              ListTile(
+                title: Text(
+                  context.l10n.backgroundTasks,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                subtitle:
+                    tasks.isEmpty ? Text(context.l10n.noBackgroundTasks) : null,
+              ),
+              for (final AgentTask task in tasks)
+                ListTile(
+                  key: ValueKey<String>(task.id),
+                  title: Text(task.description),
+                  trailing: IconButton(
+                    onPressed: () => onStop(task),
+                    tooltip: context.l10n.stop,
+                    icon: const Icon(Icons.stop_circle_outlined),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
     );
   }
 }

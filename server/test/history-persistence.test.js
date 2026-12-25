@@ -113,3 +113,34 @@ test('a message added during a background write still reaches the file', async (
   history.upsertHistoryMessage('late', late);
   await until(() => fs.existsSync(file) && fs.readFileSync(file, 'utf8') === JSON.stringify(expected));
 });
+
+test('a reply being written waits for the streaming deadline, and any other change does not', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { history } = freshHistory();
+  history.upsertHistoryMessage('s', message('m1'));
+  history.flushHistory();
+  const open = t.mock.method(fs.promises, 'open');
+  const stream = (streaming) =>
+    history.updateHistoryMessage('s', 'm1', (old) => ({ ...old, metadata: { streaming } }));
+  const pass = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
+  // A write starts after its timer, once the one before it is on disk.
+  const writes = async (count) => {
+    const end = process.hrtime.bigint() + 5_000_000_000n;
+    while (open.mock.callCount() < count && process.hrtime.bigint() < end) await pass(0);
+    return open.mock.callCount();
+  };
+  for (let i = 0; i < 99; i += 1) {
+    stream(true);
+    await pass(100);
+  }
+  assert.equal(open.mock.callCount(), 0, 'text alone does not rewrite the file');
+  await pass(100);
+  assert.equal(await writes(1), 1, 'but it is kept every ten seconds');
+  stream(true);
+  stream(false);
+  await pass(300);
+  assert.equal(await writes(2), 2, 'the finished reply is written at once');
+});

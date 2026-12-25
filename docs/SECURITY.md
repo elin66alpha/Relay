@@ -243,6 +243,10 @@ forward to the bound tailnet IP and backend port.
 ## What Relay does not do
 
 - It does not sandbox Claude Code, Codex, OpenCode, or Hermes.
+- It does not ask before an agent acts. Claude Code starts on its Bypass tier,
+  which skips every permission check, so a new chat can run any command as the
+  backend user. Pick Auto, Auto-accept edits or Plan only for a session that
+  should do less. An isolated install offers neither Bypass nor Auto.
 - It cannot stop an enabled fast mode, Ultracode or high-permission agent from consuming
   provider quota or changing files within its effective access.
 - It cannot protect an already compromised backend host or browser profile.

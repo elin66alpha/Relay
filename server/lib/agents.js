@@ -6,6 +6,7 @@ const path = require('path');
 
 const { getDefaultWorkdir, assertInsideWorkspace } = require('./workdir');
 const {
+  claudePlanChoices,
   claudeSdkOptions,
   acpSessionOptions,
   codexSessionOptions,
@@ -13,6 +14,7 @@ const {
 const { createJsonStore } = require('./json-store');
 const {
   hermesModelOptions,
+  parseClaudeCatalog,
   parseOpenCodeModels,
   parseAgyModels,
   recordCursorCatalog,
@@ -34,6 +36,7 @@ const {
   answerAgyInteraction,
   cancelAgyInvocation,
   agyContextFromTrajectory,
+  rememberClaudeLimits,
 } = require('./usage');
 
 const TIMEOUT_MS = parseInt(
@@ -133,25 +136,6 @@ function oneLine(value, max = 100) {
   return text.length > max ? `${text.slice(0, max - 1)}...` : text;
 }
 
-function makeDeltaEmitter(onEvent) {
-  let streamed = '';
-  return (value) => {
-    const text = String(value || '');
-    if (!text) return;
-
-    let delta = text;
-    if (streamed && text.startsWith(streamed)) {
-      delta = text.slice(streamed.length);
-    } else if (streamed && streamed.endsWith(text)) {
-      delta = '';
-    }
-
-    if (!delta) return;
-    streamed += delta;
-    emit(onEvent, { type: 'delta', text: delta });
-  };
-}
-
 // Shared tail for every runner: resolve the __retry marker (a stale resumed
 // session was cleared — run the turn once more from scratch) and the
 // __authError marker (raise a typed error instead of returning CLI text).
@@ -207,7 +191,11 @@ function claudeExecutablePath() {
 // ever a cache over the stored session id.
 const isAlwaysOn = (key) => alwaysOnSessions.has(key);
 
-const claudePool = createClaudeSessionPool({ turnTimeoutMs: TIMEOUT_MS, isAlwaysOn });
+const claudePool = createClaudeSessionPool({
+  turnTimeoutMs: TIMEOUT_MS,
+  isAlwaysOn,
+  onRateLimit: rememberClaudeLimits,
+});
 
 // opencode, hermes, agy, and cursor each ship an `acp` subcommand: the same idea as
 // the Claude SDK over a different protocol — one process that stays open and
@@ -333,10 +321,20 @@ function cliOutput(bin, args) {
 }
 
 // Catalogs that belong to the account or the host config rather than the
-// binary, so discovery cannot read them from files: Cursor's over ACP,
-// OpenCode's from `opencode models` (free models change server-side, and it
-// lists every provider configured on the host), and Hermes' configured model.
+// binary, so discovery cannot read them from files: Claude's from its handshake,
+// Cursor's over ACP, OpenCode's from `opencode models` (free models change
+// server-side, and it lists every provider configured on the host), and Hermes'
+// configured model.
 const CATALOG_FETCHERS = {
+  claude: {
+    bin: 'claude',
+    fetch: () =>
+      claudePool
+        .inspect({
+          cwd: getDefaultWorkdir(), executablePath: claudeExecutablePath(), fast: true,
+        })
+        .then((info) => recordReportedModels('claude', parseClaudeCatalog(info))),
+  },
   agy: {
     bin: 'agy',
     fetch: (bin) => cliOutput(bin, ['models']).then((out) =>
@@ -387,6 +385,34 @@ function refreshAgentModels(agentKey, { force = false } = {}) {
       state.pending = null;
     });
   return state.pending;
+}
+
+// Slash commands Relay has a control of its own for.
+const HIDDEN_COMMANDS = new Set(['clear', 'model', 'effort', 'fast']);
+const commandLists = new Map(); // work directory -> { at, list: Promise }
+
+// The slash commands Claude takes in a work directory: its own, the user's, the
+// project's and the plugins'. Asked for when someone types `/`, and kept as long
+// as a model catalog. The other agents publish no such list.
+function agentCommands(agentKey, workdir) {
+  if (agentKey !== 'claude') return Promise.resolve([]);
+  const cwd = workdir || getDefaultWorkdir();
+  const known = commandLists.get(cwd);
+  if (known && Date.now() - known.at < CATALOG_TTL_MS) return known.list;
+  const list = claudePool
+    .inspect({ cwd, executablePath: claudeExecutablePath() })
+    .then(({ commands }) =>
+      commands
+        .filter(({ name }) => !HIDDEN_COMMANDS.has(name) && !name.startsWith('__'))
+        .map(({ name, description, argumentHint }) => ({
+          name,
+          description: oneLine(description || '', 160),
+          argumentHint: oneLine(argumentHint || '', 60),
+        })),
+    );
+  commandLists.set(cwd, { at: Date.now(), list });
+  list.catch(() => commandLists.delete(cwd));
+  return list;
 }
 
 // codex speaks its own app-server protocol rather than ACP, but the pool
@@ -465,33 +491,60 @@ function shutdownPools() {
 // assistant messages (Claude's mid-task follow-up notes, then a final summary).
 // Each distinct message id marks a new segment; emitting a `segment` boundary
 // lets the app keep every message with its own timestamp instead of collapsing
-// them into the final result text.
+// them into the final result text. Text goes out token by token; the finished
+// block that follows only adds what was never streamed, like the output of a
+// slash command.
+// shortcut: text of a response the CLI later replaces (`supersedes`) stays in
+// the reply; drop it here once replies can lose a segment.
 function claudeEventEmitter(onEvent) {
-  let emitDelta = makeDeltaEmitter(onEvent);
-  let currentMsgId = null;
+  let messageId = null;
+  let streamed = false;
+  const open = (id) => {
+    if (messageId !== null && id !== messageId) emit(onEvent, { type: 'segment' });
+    messageId = id;
+  };
   return (event) => {
-    if (
-      event.type === 'assistant' &&
-      event.message &&
-      Array.isArray(event.message.content)
-    ) {
-      const msgId = event.message.id || 'msg';
-      if (currentMsgId !== null && msgId !== currentMsgId) {
-        // Claude moved on to a fresh follow-up message in the same turn.
-        emit(onEvent, { type: 'segment' });
-        emitDelta = makeDeltaEmitter(onEvent);
+    // A subagent's messages carry the tool call that started it. They show as
+    // steps; the reply is Claude's own text.
+    const own = !event.parent_tool_use_id;
+    if (event.type === 'stream_event') {
+      const part = event.event;
+      if (!own) return;
+      if (part.type === 'message_start') open(part.message.id);
+      else if (part.type === 'content_block_start') streamed = false;
+      else if (part.type === 'content_block_delta' && part.delta.type === 'text_delta') {
+        streamed = true;
+        emit(onEvent, { type: 'delta', text: part.delta.text });
       }
-      currentMsgId = msgId;
+    } else if (event.type === 'assistant' && event.message && Array.isArray(event.message.content)) {
+      // An API error Claude Code reports as a message; the result repeats it.
+      if (event.error) return;
+      if (own) open(event.message.id || 'msg');
       for (const block of event.message.content) {
-        if (block.type === 'text' && block.text) {
-          emitDelta(block.text);
+        if (block.type === 'text' && block.text && own) {
+          if (!streamed) emit(onEvent, { type: 'delta', text: block.text });
+          streamed = false;
           emit(onEvent, `Claude: ${oneLine(block.text)}`);
         } else if (block.type === 'tool_use') {
           emit(onEvent, `Tool: ${toolBrief(block.name, block.input)}`);
         }
       }
+    } else if (event.type === 'note') {
+      // Text Relay adds between two of Claude's messages.
+      open(event);
+      emit(onEvent, { type: 'delta', text: event.text });
+    } else if (event.type === 'refused') {
+      emit(onEvent, `Blocked (needs approval): ${toolBrief(event.name, event.input)}`);
+    } else if (event.type === 'system' && event.subtype === 'permission_denied') {
+      // Refused by Claude Code itself: the Auto tier's check, or a deny rule.
+      const reason = event.decision_reason || '';
+      emit(onEvent, `Blocked: ${event.tool_name}${reason ? ` (${oneLine(reason)})` : ''}`);
     }
   };
+}
+
+function quote(text) {
+  return String(text).trim().split('\n').map((line) => `> ${line}`).join('\n');
 }
 
 // A turn an agent ran on its own, usually on a background task it started
@@ -509,18 +562,17 @@ function backgroundTurn(start, progressLines, interrupt) {
   const done = new Promise((resolve) => {
     settle = resolve;
   });
-  const onEvent = (event) => {
-    if (sink) return sink(event);
-    buffered.push(event);
-    if (started || event.type !== 'delta') return;
+  const begin = () => {
+    if (started) return;
     started = true;
     start({
       progressLines,
       run(emitEvent) {
         for (const event of buffered.splice(0)) emitEvent(event);
         sink = emitEvent;
-        return done.then((text) => {
+        return done.then(({ text, error }) => {
           if (cancelled) throw new AgentCancelledError();
+          if (error) throw error;
           return text;
         });
       },
@@ -531,40 +583,153 @@ function backgroundTurn(start, progressLines, interrupt) {
     });
   };
   return {
-    onEvent,
+    onEvent(event) {
+      if (sink) return sink(event);
+      buffered.push(event);
+      if (event.type === 'delta') begin();
+    },
     finish(text) {
-      settle(text);
+      settle({ text });
     },
     fail() {
-      settle('');
+      settle({ text: '' });
+    },
+    // The agent reported an error, which shows even before any text.
+    failWith(error) {
+      begin();
+      settle({ error });
     },
   };
 }
 
-function claudeBackgroundTurn(start, notices, interrupt) {
+function claudeBackgroundTurn(start, notices, interrupt, asked = false) {
   const lines = notices
     .map((notice) => oneLine(notice.summary || notice.status || ''))
     .filter(Boolean)
     .map((summary) => `Background task: ${summary}`);
   const background = backgroundTurn(
-    start, lines.length ? lines : ['Claude continued on its own.'], interrupt,
+    start, lines.length || asked ? lines : ['Claude continued on its own.'], interrupt,
   );
   return {
     onMessage: claudeEventEmitter(background.onEvent),
     finish(result) {
-      // The streamed text stands in when there is no successful result text.
-      background.finish(
-        result.subtype === 'success' && typeof result.result === 'string'
-          ? result.result.trim()
-          : '',
-      );
+      if (result.is_error) background.failWith(new Error(claudeResultText(result)));
+      // The streamed text stands in when the result has none.
+      else background.finish(claudeResultText(result));
     },
     fail: background.fail,
   };
 }
 
+// What a result says: the reply, or why there is none.
+function claudeResultText(result) {
+  if (typeof result.result === 'string' && result.result.trim()) return result.result.trim();
+  return (result.errors || [])
+    .filter((line) => !line.startsWith('[ede_diagnostic]'))
+    .join('\n')
+    .trim();
+}
+
+const NOBODY_ANSWERS =
+  'Nobody is here to answer. Do not ask again in this turn. Decide yourself when it is safe ' +
+  'to; otherwise end your turn with the question written out as text.';
+const PLAN_WAITS =
+  'The plan has been shown to the user, who will answer in a later message. End your turn now, ' +
+  'without repeating the plan.';
+const NOT_ALLOWED =
+  "This chat's permission setting does not allow this, and nobody can approve it here. Do not " +
+  'retry it or work around it; go on without it and say what you left out.';
+
+// Answers what Claude asks its host. Only its questions and its plans go to the
+// user, through `onAsk`; it is missing for turns nobody watches, like scheduled
+// messages and Swarm members. A tool call is settled by the chat's tier: Claude
+// Code asks only about what the tier does not allow. `onTier` receives the tier
+// an approved plan is carried out on.
+function claudeToolGate(sdkOptions, onAsk, onTier) {
+  let mode = sdkOptions.permissionMode;
+  const allow = (updatedInput, extra) => ({ behavior: 'allow', updatedInput, ...extra });
+  const deny = (message) => ({ behavior: 'deny', message });
+  const setMode = (next) => ({
+    updatedPermissions: [{ type: 'setMode', mode: next, destination: 'session' }],
+  });
+
+  const answerQuestions = async (input, ask) => {
+    const questions = (input.questions || []).map((item) => ({
+      header: item.header,
+      question: item.question,
+      multiSelect: item.multiSelect === true,
+      options: (item.options || []).map(({ label, description }) => ({ label, description })),
+    }));
+    const answer = await ask({ kind: 'question', questions });
+    if (!answer) return deny(NOBODY_ANSWERS);
+    if (answer.text) return deny(`The user answered in their own words: ${answer.text}`);
+    return allow({
+      ...input,
+      answers: Object.fromEntries(
+        questions.map((item, index) => [item.question, answer.choices[index].join(', ')]),
+      ),
+    });
+  };
+
+  const answerPlan = async (input, ask, deliver) => {
+    const plan = String(input.plan || '').trim();
+    if (plan) deliver({ type: 'note', text: plan });
+    const tiers = claudePlanChoices();
+    const answer = await ask({
+      kind: 'plan',
+      questions: [{
+        question: '',
+        options: tiers.map(({ id, label, description }) => ({ id, label, description })),
+      }],
+    });
+    if (answer && answer.text) return deny(`The user wants the plan changed: ${answer.text}`);
+    const tier = answer && tiers.find(({ label }) => label === answer.choices[0][0]);
+    if (tier) {
+      mode = tier.mode;
+      onTier(tier.id);
+      // A process started without the bypass acknowledgement cannot switch to
+      // it, so for the rest of this turn its requests are approved here.
+      const needsHost = mode === 'bypassPermissions' && !sdkOptions.allowDangerouslySkipPermissions;
+      return allow(input, setMode(needsHost ? 'acceptEdits' : mode));
+    }
+    // Claude planned on its own in a chat that needs no approval.
+    if (mode === 'bypassPermissions') return allow(input, setMode(mode));
+    return deny(PLAN_WAITS);
+  };
+
+  return async (name, input, { signal, background, deliver }) => {
+    const watched = onAsk && !background;
+    const ask = async (question) => {
+      const answer = watched ? await onAsk(question, signal) : null;
+      if (answer) deliver({ type: 'note', text: quote(askSummary(question, answer)) });
+      return answer;
+    };
+    if (name === 'AskUserQuestion') return answerQuestions(input, ask);
+    if (name === 'ExitPlanMode') return answerPlan(input, ask, deliver);
+    // Planning first is stricter than any tier, so it only needs someone to
+    // approve the plan.
+    if (mode === 'bypassPermissions' || (name === 'EnterPlanMode' && watched)) return allow(input);
+    deliver({ type: 'refused', name, input });
+    return deny(NOT_ALLOWED);
+  };
+}
+
+// How an answered question stays in the reply.
+function askSummary({ questions }, answer) {
+  if (answer.text) {
+    return [...questions.map((item) => item.question), `**${answer.text}**`].filter(Boolean).join('\n');
+  }
+  return questions
+    .map((item, index) => [item.question, `**${answer.choices[index].join(', ')}**`])
+    .flat().filter(Boolean).join('\n');
+}
+
+const NO_SESSION_RE =
+  /no conversation|session.*(not found|does not exist)|no such session|could not find/i;
+
 // `resumeId` continues that session; when null a brand-new one is started. The
-// resolved session id is persisted under `sessionKey`.
+// session id is persisted under `sessionKey` as soon as Claude names it, so a
+// turn that is stopped or fails is still part of the conversation.
 function runClaude(
   prompt,
   onEvent,
@@ -573,48 +738,39 @@ function runClaude(
   workdir,
   settings,
   onBackgroundTurn,
+  onAsk,
 ) {
   const cwd = workdir || getDefaultWorkdir();
   const prior = getSession(sessionKey);
   const resumeId = prior && prior.id ? prior.id : null;
-  const resuming = !!resumeId;
-  // Resume reuses the saved session ID; a new conversation gets its id from
-  // the CLI's first message and persists it once the turn succeeds.
-  let sessionId = resuming ? resumeId : null;
-  let finalText = '';
-  let isError = false;
-
-  // model / effort / permission for this scope. claudeSdkOptions resolves the
-  // permission tier too; an unconfigured scope defaults to the acceptEdits
-  // "auto" tier, not full bypass. These are fixed for the life of a session
-  // process, so the pool restarts (and resumes) when they change.
+  let sessionId = resumeId;
+  let loggedOut = false;
+  // model / effort / permission for this scope.
   const sdkOptions = claudeSdkOptions(settings);
 
+  const remember = (id) => {
+    if (!id || id === sessionId) return;
+    sessionId = id;
+    if (sessionKey) setSession(sessionKey, { id });
+  };
   const emitEvents = claudeEventEmitter(onEvent);
   const onMessage = (event) => {
-    if (event.session_id) sessionId = event.session_id;
+    remember(event.session_id);
+    if (event.type === 'assistant' && event.error === 'authentication_failed') loggedOut = true;
     emitEvents(event);
   };
 
-  const finalize = (stderr) => {
-    const error = String(stderr || '').trim();
-    if (finalText.trim()) {
-      if (!isError && sessionKey) setSession(sessionKey, { id: sessionId });
-      if (isError && isAuthError(finalText)) return { __authError: true };
-      return `${isError ? 'Claude returned an error:\n' : ''}${finalText.trim()}`;
-    }
+  // Raised rather than returned, so it shows as a failed turn and not as what
+  // Claude answered.
+  const fail = (reason) => {
+    const error = String(reason || '').trim();
     // Resume can fail if the CLI removed an old session. Drop it and retry.
-    if (
-      resuming &&
-      /no conversation|session.*(not found|does not exist)|no such session|could not find/i.test(
-        error,
-      )
-    ) {
+    if (resumeId && NO_SESSION_RE.test(error)) {
       if (sessionKey) clearSession(sessionKey);
       return { __retry: true };
     }
-    if (isAuthError(error)) return { __authError: true };
-    return error || '(claude produced no output)';
+    if (loggedOut || isAuthError(error)) return { __authError: true };
+    throw new Error(error || 'Claude stopped without saying why.');
   };
 
   const run = claudePool
@@ -623,37 +779,29 @@ function runClaude(
       prompt: String(prompt),
       cwd,
       sdkOptions,
-      // Any change to the resolved options means the live process is running
-      // the wrong configuration and has to be replaced.
-      optionsKey: JSON.stringify(sdkOptions),
       resumeId,
       executablePath: claudeExecutablePath(),
       signal,
       onMessage,
+      canUseTool: claudeToolGate(
+        sdkOptions, onAsk, (id) => emit(onEvent, { type: 'permission', id }),
+      ),
       onBackgroundTurn: onBackgroundTurn
-        ? ({ notices, interrupt }) =>
-            claudeBackgroundTurn(onBackgroundTurn, notices, interrupt)
+        ? ({ notices, interrupt, asked }) =>
+            claudeBackgroundTurn(onBackgroundTurn, notices, interrupt, asked)
         : null,
     })
     .then(
       ({ result, sessionId: resolvedId, stderr, context }) => {
-        if (resolvedId) sessionId = resolvedId;
+        remember(resolvedId);
         if (context) emit(onEvent, { type: 'context', ...context });
-        if (typeof result.result === 'string') finalText = result.result;
-        // A timed-out turn reports the stop reason as the reply, not as a
-        // Claude error.
-        if (
-          result.subtype &&
-          result.subtype !== 'success' &&
-          result.subtype !== 'timeout'
-        ) {
-          isError = true;
-        }
-        return finalize(stderr);
+        const text = claudeResultText(result);
+        if (result.is_error) return fail(text || stderr);
+        return text || '(claude produced no output)';
       },
       (err) => {
         if (err && err.code === 'AGENT_CANCELLED') throw new AgentCancelledError();
-        return finalize(err && err.message);
+        return fail([err.message, errorLines(err.stderr)].filter(Boolean).join('\n'));
       },
     );
 
@@ -669,8 +817,28 @@ function runClaude(
         workdir,
         settings,
         onBackgroundTurn,
+        onAsk,
       ),
   });
+}
+
+// What a chat's live session still runs in the background. The other agents
+// report no such list.
+function agentTasks(agentKey, sessionKey) {
+  if (agentKey !== 'claude') return [];
+  return claudePool.tasks(sessionKey).map((task) => ({
+    id: task.task_id,
+    description: oneLine(task.description || task.task_type || '', 160),
+  }));
+}
+
+function stopAgentTask(agentKey, sessionKey, taskId) {
+  return agentKey === 'claude' ? claudePool.stopTask(sessionKey, taskId) : Promise.resolve(false);
+}
+
+// Adds a message to the turn a chat is running. Only Claude takes one midway.
+function steerAgent(agentKey, sessionKey, text) {
+  return agentKey === 'claude' && claudePool.steer(sessionKey, text, quote(text));
 }
 
 // Labels for the app-server's thread items (`item/completed`).
@@ -855,9 +1023,6 @@ function acpEventEmitter(onEvent) {
   let hasContext = false;
   let thinking = false;
 
-  // ACP chunks are already deltas, so they are emitted as-is rather than
-  // through makeDeltaEmitter (whose prefix de-duplication is for CLIs that
-  // re-send the whole message each time, and would drop a repeated token).
   const pushText = (text) => {
     if (!text) return;
     finalText += text;
@@ -1162,6 +1327,7 @@ async function runAgent(agentKey, prompt, onEvent, options = {}) {
     options.workdir,
     options.settings,
     options.onBackgroundTurn,
+    options.onAsk,
   );
 }
 
@@ -1174,6 +1340,10 @@ module.exports = {
   listAgents,
   getAgent,
   runAgent,
+  agentCommands,
+  agentTasks,
+  stopAgentTask,
+  steerAgent,
   purgeSession,
   refreshAgentModels,
   shutdownPools,

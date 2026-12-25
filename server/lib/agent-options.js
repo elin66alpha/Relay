@@ -19,10 +19,10 @@ const { discoverModels, groupAgyModels } = require('./model-discovery');
 const { getWorkspaceRoot } = require('./workdir');
 
 // Static fallback model catalog. The live list normally comes from
-// model-discovery (which reads what the installed CLI actually ships, newest
-// first, including legacy and brand-new models). These entries are used only
-// when discovery is unavailable or disabled (RELAY_MODEL_DISCOVERY=0). Newer or
-// older pinned ids can be added without a code change via models-extra.json (see
+// model-discovery (what the installed CLI offers, its default first, including
+// legacy and brand-new models). These entries are used only when discovery is
+// unavailable or disabled (RELAY_MODEL_DISCOVERY=0). Newer or older pinned ids
+// can be added without a code change via models-extra.json (see
 // mergeExtraModels).
 const BASE_MODELS = {
   agy: [],
@@ -30,17 +30,10 @@ const BASE_MODELS = {
   // discovered scheme (full model id) so toggling discovery never churns a
   // stored selection.
   claude: [
-    { id: 'claude-opus-4-8', label: 'Opus 4.8' },
-    { id: 'claude-opus-4-7', label: 'Opus 4.7' },
-    { id: 'claude-opus-4-6', label: 'Opus 4.6' },
-    {
-      id: 'claude-sonnet-4-6',
-      label: 'Sonnet 4.6',
-    },
-    {
-      id: 'claude-haiku-4-5',
-      label: 'Haiku 4.5',
-    },
+    { id: 'claude-opus-5-6', label: 'Opus 5.6' },
+    { id: 'claude-sonnet-5-6', label: 'Sonnet 5.6' },
+    { id: 'claude-fable-5-2', label: 'Fable 5.2' },
+    { id: 'claude-haiku-5-5', label: 'Haiku 5.5' },
   ],
   codex: [
     {
@@ -124,7 +117,7 @@ const ULTRACODE_MODES = { claude: FAST_CHOICES };
 
 // Permission tiers. AGENT_DEFAULTS below picks the initial tier per agent. Codex
 // keeps approvals off on every tier, so the sandbox is the whole boundary:
-// Relay has no approval UI, so a prompt has no one to answer it.
+// Relay has no approval UI for tools, so a prompt has no one to answer it.
 const PERMISSIONS = {
   agy: [
     { id: 'cautious', label: 'Cautious', description: 'Refuse tool requests that need approval.' },
@@ -137,9 +130,14 @@ const PERMISSIONS = {
       description: 'Skip all permission checks.',
     },
     {
+      id: 'auto',
+      label: 'Auto',
+      description: 'Claude checks each action and refuses risky ones.',
+    },
+    {
       id: 'acceptEdits',
       label: 'Auto-accept edits',
-      description: 'Auto-approve file edits; other tools may block in non-interactive mode.',
+      description: 'Auto-approve file edits; refuse commands that need approval.',
     },
     {
       id: 'plan',
@@ -212,22 +210,22 @@ const PERMISSIONS = {
   ],
 };
 
-// The tier of each agent that approves everything or runs unsandboxed. An
-// isolated install (RELAY_WORKSPACE_ROOT) does not offer it, and a stored
-// choice of it falls back to the agent's first remaining tier.
-const UNCONFINED_PERMISSION = {
-  agy: 'bypass',
-  claude: 'bypass',
-  codex: 'full-access',
-  opencode: 'bypass',
-  hermes: 'yolo',
-  cursor: 'bypass',
+// The tiers of each agent that approve commands on their own or run
+// unsandboxed. An isolated install (RELAY_WORKSPACE_ROOT) does not offer them,
+// and a stored choice of one falls back to the agent's first remaining tier.
+const UNCONFINED_PERMISSIONS = {
+  agy: ['bypass'],
+  claude: ['bypass', 'auto'],
+  codex: ['full-access'],
+  opencode: ['bypass'],
+  hermes: ['yolo'],
+  cursor: ['bypass'],
 };
 
 function permissionsFor(agentKey) {
   const tiers = PERMISSIONS[agentKey] || [];
   if (!getWorkspaceRoot()) return tiers;
-  return tiers.filter((tier) => tier.id !== UNCONFINED_PERMISSION[agentKey]);
+  return tiers.filter((tier) => !UNCONFINED_PERMISSIONS[agentKey].includes(tier.id));
 }
 
 // CLI invocation + how to query/update each binary.
@@ -242,14 +240,14 @@ const CLI = {
 
 // The initial effort / permission for a never-configured scope. Every value is
 // a real, user-visible option id (no opaque "default") so the effective setting
-// is always knowable. The model default is derived from the live catalog (newest
-// first) rather than pinned here, so it tracks the installed CLI. Permission
-// starts on a safer "auto" tier instead of full bypass: claude auto-accepts
-// edits and codex writes within the workspace (approvals disabled so exec never
-// hangs).
+// is always knowable. The model default is derived from the live catalog (its
+// first entry) rather than pinned here, so it tracks the installed CLI. Claude
+// starts on full bypass, so a turn started from a phone never stops on a
+// command it may not run; codex writes within the workspace (approvals disabled
+// so exec never hangs).
 const AGENT_DEFAULTS = {
   agy: { permission: 'cautious' },
-  claude: { effort: 'high', permission: 'acceptEdits', fast: 'off', ultracode: 'off' },
+  claude: { effort: 'medium', permission: 'bypass', fast: 'off', ultracode: 'off' },
   codex: { effort: 'medium', permission: 'workspace-write', fast: 'off' },
   // Non-interactive defaults that can actually do work; effort stays unset
   // (model-specific) and opencode's model default comes from the catalog.
@@ -509,11 +507,12 @@ function describeAgent(agentKey) {
       fast: groups.fast.length > 0,
       ultracode: groups.ultracode.length > 0,
     },
-    model: groups.model.map(({ id, label, description, group }) => ({
+    model: groups.model.map(({ id, label, description, group, noFast }) => ({
       id,
       label,
       description,
       group,
+      noFast,
     })),
     effort: strip(groups.effort),
     effortByModel,
@@ -553,12 +552,12 @@ function normalizeSettings(agentKey, settings) {
   const defaultEffort = effortDefaultFor(agentKey, model, efforts);
   const effort = pick(efforts, s.effort, defaultEffort && defaultEffort.id);
   if (effort) out.effort = effort.id;
-  const permission = pick(
-    groups.permission,
-    // Older clients and stored Codex settings used bypass for full access.
-    agentKey === 'codex' && s.permission === 'bypass' ? 'full-access' : s.permission,
-    groups.defaults.permission,
-  );
+  let wanted = s.permission;
+  // Older clients and stored Codex settings used bypass for full access.
+  if (agentKey === 'codex' && wanted === 'bypass') wanted = 'full-access';
+  // A model without Auto gets the next stricter tier, never the wider default.
+  if (wanted === 'auto' && model && model.auto === false) wanted = 'acceptEdits';
+  const permission = pick(groups.permission, wanted, groups.defaults.permission);
   if (permission) out.permission = permission.id;
   const fast = pick(groups.fast, s.fast, groups.defaults.fast);
   if (fast) out.fast = fast.id;
@@ -573,9 +572,17 @@ function normalizeSettings(agentKey, settings) {
 // the single source of truth for both shapes.
 const CLAUDE_PERMISSION_MODES = {
   bypass: 'bypassPermissions',
+  auto: 'auto',
   acceptEdits: 'acceptEdits',
   plan: 'plan',
 };
+
+// The tiers a finished plan can be carried out on, as the choices of its card.
+function claudePlanChoices() {
+  return permissionsFor('claude')
+    .filter((tier) => tier.id !== 'plan')
+    .map((tier) => ({ ...tier, mode: CLAUDE_PERMISSION_MODES[tier.id] }));
+}
 
 function claudeSdkOptions(settings) {
   const chosen = normalizeSettings('claude', settings);
@@ -690,6 +697,7 @@ module.exports = {
   CLI,
   describeAgent,
   normalizeSettings,
+  claudePlanChoices,
   claudeSdkOptions,
   acpSessionOptions,
   codexSessionOptions,

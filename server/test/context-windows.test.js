@@ -60,6 +60,7 @@ test('history returns the window for the session effective model, or null', () =
   };
   let model = 'history-model';
   const router = createChatRouter({
+    agentTasks: () => [],
     resolveAgentScope: () => scope,
     runningScopes: new Set(),
     scopeChains: new Map(),

@@ -25,7 +25,7 @@ In:
 
 Out:
 - Logging agents in from Relay. Reason: every credential is created on the host by the CLI itself.
-- An approval UI for agent tool requests. Reason: approvals are answered from the configured permission tier.
+- An approval UI for agent tool requests. Reason: approvals are answered from the configured permission tier. Claude's own questions (`AskUserQuestion`) and finished plans (`ExitPlanMode`) are not approvals and do reach the user, as a card in solo chat.
 - Per-turn agent process spawning. Reason: all agents run in pooled live sessions.
 
 ## Architecture
@@ -50,28 +50,28 @@ script is under `scripts/` except the Node tools in `server/scripts/`.
 |---|---|---|---|
 | server/server.js | config, middleware, auth, scope queue, SSE fan-out, workdir presence, route context wiring, static Web; holds no feature logic | HTTP on PORT | lib/*, routes/* |
 | server/routes/* | HTTP API per area (meta, push, fs, chat, group, sessions, quota, terminal, browser); group.js also orchestrates Swarm waves | factory(routeContext) -> express.Router | routeContext for anything with state or I/O; Node built-ins and argument-only lib/* helpers required directly |
-| server/lib/agents.js | process-runner boundary | runAgent(agent, prompt, onEvent, {workdir, settings, sessionKey}); onEvent receives progress, delta, segment, and `context` ({used, size}) events; purgeSession | session pools, agent-options, model-discovery, cli-paths, json-store, workdir |
-| server/lib/claude-session-pool.js | Claude Agent SDK sessions per scope | pool send/forget/shutdown; send resolves {result, sessionId, stderr, context} | Agent SDK, session-slots, bounded-integer |
+| server/lib/agents.js | process-runner boundary | runAgent(agent, prompt, onEvent, {workdir, settings, sessionKey, onAsk}); onEvent receives progress, delta, segment, `context` ({used, size}) and `permission` (a plan was approved on this tier) events; steerAgent, agentTasks, stopAgentTask, agentCommands (Claude Code only); purgeSession | session pools, agent-options, model-discovery, cli-paths, json-store, workdir |
+| server/lib/claude-session-pool.js | Claude Agent SDK sessions per scope | pool send/steer/tasks/stopTask/inspect/forget/shutdown; send resolves {result, sessionId, stderr, context} | Agent SDK, session-slots, bounded-integer |
 | server/lib/stdio-agent-pool.js (+acp-, codex-session-pool.js) | shared JSON-RPC stdio pool + drivers. The ACP driver authenticates after initialize only when the caller passes authMethod, sends clientMeta, applies ordered config options, and lists models (listModels) when the caller passes those options; a command may add env | pool API, driver | child_process, session-slots, bounded-integer |
 | server/lib/session-slots.js | shared session cap, LRU eviction and idle timers; pool-supplied background-work and always-on policies (always-on keys are exempt from idle close, LRU eviction, and `maxLive`) | createSessionSlots; acquireSlot(key)/releaseSlot, pumpWaiters, clearIdleTimer/scheduleIdleClose, waiting | pool close callback |
 | server/lib/always-on-sessions.js | in-memory registry of up to 3 always-on solo-chat sessions per backend, keyed by conversation scope key; cleared on restart | MAX_ALWAYS_ON, createAlwaysOnSessions, alwaysOnSessions (has, add, remove, list) | none |
 | server/lib/sse.js | shared SSE negotiation, event writes and stream close | wantsStream, writeStreamEvent, endStream | none |
 | server/lib/bounded-integer.js | bounded integer parsing with a fallback | boundedInteger | none |
 | server/lib/cli-paths.js | where agent CLIs and Relay's Cursor files live: CLI lookup (PATH, then per-user fallbacks, cached a minute), Cursor's auth file and Relay's CURSOR_CONFIG_DIR; cliCommand turns a CLI into a shell-free `{cmd, args}`, resolving a Windows npm/pnpm `.cmd` launcher to the Node script or binary it wraps, and every CLI spawn goes through it | cliCommand, locateBin, resolveBin, commandExists, executableInPath, cursorAuthFile, CURSOR_CONFIG_DIR | none |
-| server/lib/model-discovery.js | locate each CLI and read its model catalog, cached for a minute (including "not installed"); keep catalogs the CLI is asked for (Cursor over ACP, `opencode models`, Hermes' configured model) in reported-models.json | discoverModels, clearModelDiscoveryCache, parseCursorCatalog, parseOpenCodeModels, hermesModelOptions, recordReportedModels | child_process, json-store, cli-paths |
+| server/lib/model-discovery.js | locate each CLI and read its model catalog, cached for a minute (including "not installed"); keep catalogs the CLI is asked for (Claude's SDK handshake, Cursor over ACP, `opencode models`, Hermes' configured model) in reported-models.json | discoverModels, clearModelDiscoveryCache, parseClaudeCatalog, parseCursorCatalog, parseOpenCodeModels, hermesModelOptions, recordReportedModels | child_process, json-store, cli-paths |
 | server/lib/agent-status.js, diagnostics.js | agent install/auth state from stored CLI auth files (an installed agy with an unreadable keyring login remains usable and reports unknown login status; a missing CLI reports false; on macOS a Claude login in the Keychain counts, checked by attributes only); GET /api/diagnostics report | getAgentStatuses, clearAgentStatusCache; buildDiagnostics | agents, cli-paths, claude-credentials (agent-status); agent-status, tokens, workdir (diagnostics) |
 | server/lib/claude-credentials.js | where Claude Code's OAuth login lives: `~/.claude/.credentials.json`, or the macOS login Keychain (`Claude Code-credentials`) when that file is absent on darwin; a refreshed token is written back to the place it was read from | createClaudeCredentialStore (read, readCreds, write, mtimeMs), macKeychain, parseKeychainAttributes, decodeKeychainSecret | child_process (`security`) |
 | server/lib/machine-info.js | CPU model, memory and GPU names (probed once), used/total of every local disk (Linux /proc/mounts block devices, macOS / and /Volumes, Windows drive letters), live mainboard/SSD/CPU/GPU temperatures (each the average of its sensors) from Linux hwmon and nvidia-smi; GET /api/machine | machineInfo | os, fs, child_process (lspci, system_profiler, powershell, nvidia-smi) |
 | server/lib/self-update.js | the backend's own version and its in-place upgrade: starts the host updater (the installed scripts/install/unix/update.sh with RELAY_DIR on Linux/macOS, scripts/install/windows/update.ps1 on Windows) in a process that outlives the restart; refuses a git checkout and a second run within ten minutes; output goes to `relay-update.log` in the OS temp directory | backendVersion, startBackendUpdate (via routeContext), updateCommand, UpdateError | child_process |
 | server/lib/credential-file.js | encrypted relay.credentials.v1 payload for QR/file onboarding | encryptCredential | crypto |
 | server/lib/agent-options.js / agent-settings.js | option validation and representation / persisted per-session settings | describeAgent, normalizeSettings, getSettings/setSettings | model-discovery, json-store |
-| server/lib/agent-turn.js | one solo turn, background Claude/Codex/Antigravity turns and the task-completion notification | runAgentTurn, responders, createBackgroundTurnHandler, createTaskCompletionNotifier | agents, history, sse |
+| server/lib/agent-turn.js | one solo turn and the question it may be waiting on, background Claude/Codex/Antigravity turns, and the notification for a finished, failed or asking turn | runAgentTurn, responders, createBackgroundTurnHandler, createTaskCompletionNotifier | agents, history, sse |
 | server/lib/group-turn.js | Swarm prompt building | parseMentions, deltaSince, buildGroupPrompt | none |
 | server/lib/peer-client.js | another Relay backend's HTTP API for remote Swarm members: agents, sessions (restoring the peer's active session), one SSE turn in the runAgent contract, cancel; the peer token lives only in the client's closure | createPeerClient (via routeContext), normalizeBaseUrl, peerIdFor, splitMemberKey, PeerError | fetch (Node built-in) |
 | server/lib/context-windows.js | last context window size each agent + model reported, so a conversation without a reply can still show its limit | recordContextWindow(agent, model, size), contextWindowFor(agent, model); GET /api/history returns it as `contextWindow` | json-store |
-| server/lib/history.js, chat-sessions.js, groups.js, tokens.js | persistence | per-module load/save | json-store (history: own writer: background flush writes scope by scope in chunks; a file that exists but cannot be loaded is renamed to `<file>.corrupt-<time>` before history starts empty) |
+| server/lib/history.js, chat-sessions.js, groups.js, tokens.js | persistence | per-module load/save | json-store (history: own writer: background flush writes scope by scope in chunks, at most every ten seconds while a reply is only gaining text; a file that exists but cannot be loaded is renamed to `<file>.corrupt-<time>` before history starts empty) |
 | server/lib/filesystem.js, workdir.js | path policy, streamed uploads under a byte cap, directory zip downloads | resolve/list/prepare, streamUploadToFile, sendDirectoryZip | tokens, fcm, cli-paths (denylist paths from their owners), machine-info (disks for `drives`) |
-| server/lib/usage.js, quota-*.js | quota reporting, schedules and sending them at a reset, Claude/Codex keepalive loops that also feed the reset watch (no polling) | buildUsageReport, schedule API, createQuotaScheduleRunner, createQuotaWatch, start{Claude,Codex}QuotaKeepalive | json-store, cli-paths, claude-credentials |
+| server/lib/usage.js, quota-*.js | quota reporting (a Claude turn's own rate-limit events update the cached reading), schedules and sending them at a reset, Claude/Codex keepalive loops that also feed the reset watch (no polling) | buildUsageReport, schedule API, createQuotaScheduleRunner, createQuotaWatch, start{Claude,Codex}QuotaKeepalive | json-store, cli-paths, claude-credentials |
 | server/lib/notify.js, push.js, fcm.js | notifications | notifyAll | subscription-store |
 | server/lib/terminal-manager.js | resumable PTY per token; owns the server's WebSocket upgrade listener | createTerminalManager; attachServer(server, otherUpgrade) hands other paths to otherUpgrade before a 404 | node-pty, bounded-integer |
 | server/lib/browser-manager.js | one headless Chrome/Chromium/Edge per token over `--remote-debugging-pipe`: JPEG screencast out, validated input in, loopback-only address bar; new loopback tabs navigate the streamed page; external HTTP(S) addresses go to the app (`open`) for confirmation | createBrowserManager (createTicket, handleUpgrade, attachClient, closeSession(tokenId), closeAll), findBrowser, launchPage (AbortSignal, closed promise), loopbackUrl | child_process, ws, cli-paths, bounded-integer |
@@ -132,16 +132,27 @@ architecture change (see Changes).
   cap (ordinary sessions keep their full cap); toggling never spawns or restarts
   a CLI process and stays out of agent settings / `optionsKey`.
   - `server/lib/claude-session-pool.js` — one Agent SDK process per scope.
-    Settings resolve to SDK options (`claudeSdkOptions`) rather than argv, and
-    are fixed for the life of a process, so a change restarts it with `resume`.
+    Settings resolve to SDK options (`claudeSdkOptions`) rather than argv.
+    Model, effort, permission, Fast mode and Ultracode change on the running
+    process through control requests before the next turn. Only what the SDK
+    fixes at start (`allowDangerouslySkipPermissions`, `allowedTools`), or a
+    change it refuses or leaves unanswered for ten seconds, restarts the
+    process with `resume`.
     Claude also runs turns nobody sent (a background task finishing, or resume
     after one was cut off), which end in a `result` too: a turn settles only on
-    the result whose `user_message_uuid` names the message it pushed. Running
+    the result whose `user_message_uuids` name the message it pushed. Running
     background tasks keep a process from idle eviction. A turn Claude starts
     while idle is a background turn: in solo chat it becomes a reply of its
     own, queued on the scope and stopped by Stop like any turn, once it
     writes text. A message pushed while it runs may be folded into it; the
     result naming that message then ends both.
+    A message the user adds to a running turn (`steer`) is pushed the same way:
+    Claude reads it after its current tool call and it is quoted in the reply
+    where it was read, or it runs as a turn of its own when the turn was already
+    ending. Stop takes back what Claude has not read (`cancelAsyncMessage`,
+    which the SDK does not document).
+    `inspect` starts a process that never gets a prompt, without hooks or MCP
+    servers, to read the model and slash command lists; it costs no tokens.
   - `server/lib/stdio-agent-pool.js` — the shared pool for the CLIs that
     speak line-delimited JSON-RPC on stdio. It owns the process, the wire, the
     session cap, idle eviction and cancellation; a `driver` supplies the
@@ -184,6 +195,15 @@ architecture change (see Changes).
       idle close, bounded by the turn timeout since its last activity when a
       completion is missing; the hard session cap still prefers idle sessions
       without child work. Ordinary background shell exits do not wake Codex.
+  - Claude's questions and finished plans go to the user (`claudeToolGate` in
+    `agents.js`, `onAsk` in `agent-turn.js`), only in a solo turn whose client
+    sent `interactive: true`. One question is open at a time, it lives in
+    memory with its turn, and it is in the history entry (`metadata.ask`) and
+    in every `agent_ask` event, so any device can answer and a reconnect shows
+    it again. After 30 minutes, and at once in turns nobody watches (Swarm,
+    scheduled, background, older clients), Claude is told that nobody is there
+    and decides or stops. Waiting does not count toward the turn's time limit.
+    Approving a plan picks the tier it runs on and saves it for the session.
   - Relay answers the agents' approval requests from the configured tier,
     because there is no approval UI to route them to. The runner's policy
     answers yes or no; translating that into each protocol's vocabulary is the
@@ -210,8 +230,10 @@ architecture change (see Changes).
       needed), recorded through `recordCursorCatalog` in `model-discovery.js`
       at startup, after a CLI update, and on picker opens at most every ten
       minutes. Cursor emits no context usage, so the app hides the meter.
-  - `refreshAgentModels` uses the same schedule for OpenCode, whose list is
-    `opencode models` (free models change on OpenCode's side, and it includes
+  - `refreshAgentModels` uses the same schedule for Claude, whose models with
+    their effort levels, Auto support and Fast mode come from `inspect` (an
+    alias is stored as the full id it stands for, so a saved choice never moves
+    to another model), for OpenCode, whose list is `opencode models` (free models change on OpenCode's side, and it includes
     every provider configured on the host), and for Hermes, whose picker
     shows only the host's configured model as `default`. `acpSessionOptions`
     never sends `default` to Hermes, so it keeps running that model.
@@ -254,7 +276,16 @@ architecture change (see Changes).
   composer strip, Antigravity displays a short prompt directing the user to
   Quota usage instead of querying or rendering individual quota meters. No
   scheduler is added for agy.
+- Claude Code defaults to the `bypass` tier and `medium` effort. An isolated
+  install offers neither `bypass` nor `auto`, because both let commands leave
+  the workspace, and defaults to `acceptEdits`. `auto` on a model without it
+  runs as `acceptEdits`.
+- A failed turn keeps what was already written, ends with the reason and
+  carries `errorCode`; an API error, a refused command and an expired login
+  must never be stored as a normal reply.
 - Fast mode is a control for Claude Code, Codex, and Cursor and defaults off.
+  A Claude model whose Fast mode cannot work carries `noFast` with the reason,
+  and the app shows the switch off and disabled.
   Claude receives a `fastMode` settings override; Codex receives an explicit
   `serviceTier` of `fast` or `default` on every turn; Cursor receives `fast`
   `true` or `false` for every model that has the option.
@@ -265,9 +296,9 @@ architecture change (see Changes).
   refuses it and Relay has no approval UI. `groups.js` drops it from Swarm
   members: a workflow answers in a background turn, which a Swarm does not
   receive.
-- Codex models and model-specific reasoning levels come from structured CLI
-  metadata, with bundled/cache/static fallbacks. Do not reintroduce binary
-  string scanning for Codex model ids, because it can mistake a model-name
+- Claude and Codex models and their reasoning levels come from structured CLI
+  metadata, with cached and static fallbacks. Do not reintroduce binary
+  string scanning for model ids, because it can mistake a model-name
   prefix for a supported model and loses per-model reasoning choices.
 - `describeAgent` and `getSettings` are hot paths for option refreshes and every
   turn, so keep them free of subprocesses and per-call file reads.
@@ -492,9 +523,13 @@ architecture change (see Changes).
 | Session rename (every session except Main) | routes/sessions, chat-sessions, features/chat drawer | active |
 | Always-on sessions (up to 3 solo-chat sessions per backend in memory; exempt from idle close, LRU eviction, and per-pool caps; chat header pin toggle and Home list with jump-to-session and unpin; hidden against older backends returning 404) | always-on-sessions, session-slots, agents, routes/sessions, core/models/always_on_session, core/backend, features/chat | active |
 | Message Copy (all settled replies) and Edit (user messages: text back into the composer, nothing rewritten) | features/chat | active |
+| Claude's questions and plan approval as a card in solo chat: one tap for a single choice, or type an answer; a plan is approved together with the permission tier it runs on; push alert when no device has the workspace open | agents (claudeToolGate), agent-turn, routes/chat (`/api/chat/answer`), core/models/chat_message, chat/ask_card, chat/bot_chat_controller | active |
+| Send now: a queued message goes into Claude's running turn | claude-session-pool (steer), routes/chat (`/api/chat/steer`), chat/bot_chat_controller, chat/bot_message_bubble | active |
+| Background task list for Claude Code (count beside the context meter, shown only while tasks run; Stop per task) | claude-session-pool (tasks, stopTask), routes/chat, chat/bot_chat_screen | active |
+| Slash command menu for Claude Code (typing `/` lists and filters the commands of the CLI, the user, the project and plugins) | agents (agentCommands), routes/meta (`/api/agent-commands`), chat/chat_input_bar | active |
 | Per-session agent controls (model/effort/permission/fast, and Ultracode for Claude Code) | agent-options, agent-settings, chat/agent_controls | active |
 | Model picker second page (bottom link): Cursor models outside its plan (`paid`), Claude/Codex models a newer one replaced (`legacy`); Swarms list first-page models only | agent-options, chat/agent_controls, chat/swarm_form_dialog | active |
-| Live OpenCode models (`opencode models`: free models plus providers configured on the host) and a Hermes model page showing the host's configured model | agents (refreshAgentModels), model-discovery, agent-options | active |
+| Live Claude models (names, effort levels, Auto and Fast availability from the CLI's handshake) and OpenCode models (`opencode models`: free models plus providers configured on the host) and a Hermes model page showing the host's configured model | agents (refreshAgentModels), model-discovery, agent-options | active |
 | Cursor agent over ACP (design under Invariants, "Agents and controls") | agents, acp-session-pool, stdio-agent-pool, agent-options, agent-status, model-discovery, usage, routes/meta, cli_agent, chat/agent_controls, chat/context_meter | active |
 | Antigravity (`agy`) over ACP with isolated session workers, streaming and resume; separate model/effort controls, context usage meter (`GetCascadeTrajectory`), host OAuth, approval tiers and subscription quota (`RetrieveUserQuotaSummary` + headless `/usage` fallback) | agents, acp-session-pool, stdio-agent-pool, agent-options, model-discovery, agent-status, cli-paths, filesystem, usage, cli_agent, agent_icon, features/chat/context_meter, features/quota | active |
 | Background Claude and Antigravity turns, and Codex child-agent completion replies | claude-session-pool, acp-session-pool, codex-session-pool, stdio-agent-pool, agents, agent-turn (createBackgroundTurnHandler) | active |
@@ -612,6 +647,12 @@ navigation on 2026-11-09.
 - Deleting a Cursor session in the drawer removes its directory under `server/cursor-config/acp-sessions/`.
 - (Backend host) With invalid JSON in `server/chat-history.json`, start the backend: chat history is empty, the backend log has a `[history]` warning, and `server/chat-history.json.corrupt-<time>` holds the original bytes.
 - Model page: a model with `group` `legacy` (Claude Code, Codex) or `paid` (Cursor) in `GET /api/agent-options?agent=<key>` is listed only behind the bottom link, whose label shows how many there are; every other model is on the first page. Choosing a model on the second page saves it and returns to chat; reopening shows "Current: <model>" under the link. A Swarm member's model dropdown lists only first-page models.
+- (Claude Code) Ask "use AskUserQuestion to ask me which of two colours to use": the reply shows the question with one button per choice and the composer says "Type your own answer…". A tap, or a typed message, closes the card and the same turn goes on; the question and the answer stay in the reply. Reopening the page while the question is open shows it again. With the workspace closed on every device, a push says the session needs an answer. Coverage: `server/test/agents.test.js`, `server/test/agent-turn.test.js`, `server/test/chat-route.test.js`, `app/core/test/ask_and_steer_test.dart`.
+- (Claude Code on Plan only) Ask for a small plan: the plan shows formatted above "Carry out this plan? Pick a permission:"; a choice starts the work and the session's permission is then that tier.
+- (Claude Code) Send a second message while a reply runs and tap Send now: it is quoted in the running reply, or in a reply of its own when the turn was ending, and is not sent again.
+- (Claude Code) Ask it to run `sleep 90` in the background: after the reply a task count shows beside the context meter; tapping it lists the task and Stop ends it.
+- (Claude Code) Typing `/` lists commands, further letters filter them, and a tap or Tab puts the name in the composer without sending. Other agents show no menu. Coverage: `app/core/test/command_menu_test.dart`.
+- (Claude Code) Change model, effort or permission between two turns: `ps -o pid` of the session's `claude` process stays the same; only a change from or to Bypass may restart it.
 - Claude Code's Effort page starts with an Ultracode switch, off by default; other agents' pages have none. Turn it on with a model that has Extra high, permission Auto-accept edits, and ask for a workflow of two tiny agents: the turn ends, then a background reply brings the result. Reopening the page shows the switch still on.
 - Within a minute of backend start, OpenCode's model page lists exactly the ids `opencode models` prints on the host, each as model name over provider; a provider added to the host's OpenCode config appears after the next picker open more than ten minutes later, or after Update CLI.
 - Hermes shows a Model entry; its page lists one choice, the name `hermes config get model.default` prints, with the provider under it.
@@ -644,24 +685,22 @@ navigation on 2026-11-09.
 Architecture-level changes only. Keep the latest 10; fold older entries into
 one summary line.
 
-- Earlier: server routes split into server/routes (2026-06-10); agent controls persisted per workdir + agent + session (2026-10-02); feature dependencies made acyclic, with the drawer, quota state and code_block.dart moved so features never import each other (2026-10-17); context-windows.js added because no CLI exposes a model's context window before a reply (2026-10-17); upload/zip, background turns and the scheduled-message runner moved from server.js into lib/ (2026-10-18); session-slots, sse and bounded-integer extracted from the session pools and streams so their policies could not drift (2026-10-18); ACP pool gained an optional authenticate step so Cursor joins the existing session pool (2026-10-25); Cursor runs one ACP process per model choice under Relay's own CURSOR_CONFIG_DIR, because it applies a model to its whole process and persists every choice as the host CLI's default (2026-10-25); server/lib/cli-paths.js added so agents.js, model-discovery.js and filesystem.js share one CLI lookup (2026-10-26); chat screens split by responsibility and routes given routeContext for state and I/O (2026-10-26); repository regrouped by role into app/{core,shell}, scripts/{install,release,dev} and docs/ (2026-10-29).
-- 2026-10-29: design constraints moved from AGENTS.md into ENGINEERING.md (Invariants); AGENTS.md keeps the working rules for agents that share the workspace. Reason: the constraints are part of the system's design and belong with the module map, and two copies drifted apart.
-- 2026-11-09: added `mcp/`, a stdio MCP server that drives the backend only through its HTTP API and signs in with the app's encrypted credential. Reason: personal agents need the app's capabilities without new backend surface or a second auth model.
+- Earlier: server routes split into server/routes (2026-06-10); agent controls persisted per workdir + agent + session (2026-10-02); feature dependencies made acyclic, with the drawer, quota state and code_block.dart moved so features never import each other (2026-10-17); context-windows.js added because no CLI exposes a model's context window before a reply (2026-10-17); upload/zip, background turns and the scheduled-message runner moved from server.js into lib/ (2026-10-18); session-slots, sse and bounded-integer extracted from the session pools and streams so their policies could not drift (2026-10-18); ACP pool gained an optional authenticate step so Cursor joins the existing session pool (2026-10-25); Cursor runs one ACP process per model choice under Relay's own CURSOR_CONFIG_DIR, because it applies a model to its whole process and persists every choice as the host CLI's default (2026-10-25); server/lib/cli-paths.js added so agents.js, model-discovery.js and filesystem.js share one CLI lookup (2026-10-26); chat screens split by responsibility and routes given routeContext for state and I/O (2026-10-26); repository regrouped by role into app/{core,shell}, scripts/{install,release,dev} and docs/ (2026-10-29); design constraints moved from AGENTS.md into Invariants here (2026-10-29); Antigravity joined the shared ACP pool, with context and quota read from its language server because ACP reports neither (2026-11-06); `mcp/` added as a client of the HTTP API so personal agents need no new backend surface (2026-11-09).
 - 2026-11-15: added server/lib/browser-manager.js and features/browser; terminal-manager's upgrade listener hands paths it does not own to the browser manager. Reason: viewing a dev page on the backend's localhost from outside its network needs a host-side browser over Relay's existing authenticated connection, without port forwarding (path rewriting, HMR sockets, same-origin access to the Relay Web client) or new dependencies.
 - 2026-11-15: added server/lib/peer-client.js; routes/group runs remote Swarm members on another Relay backend through its existing HTTP API, with the peer credential supplied by the app per request. Reason: a Swarm needs agents from several machines without changing the other backend, adding a pairing flow, or storing another machine's token.
 - 2026-11-15: the release workflow builds and signs the Android APK from GitHub Actions Secrets; `scripts/release/add_signed_android.sh` remains a local fallback. Reason: every release asset, including the APK, now comes from one verified workflow run on the release commit; the workflow still checks the release certificate before uploading.
 - 2026-11-15: Linux and macOS backend scripts merged into scripts/install/unix; lib/linux.sh and lib/macos.sh adapt only system software and services, and scripts/install/{linux,macos} forward to it. Reason: two copies had drifted until macOS lacked the menu, agent CLI install, Web choice, token management and one-line install that Linux had.
-- 2026-11-06: Antigravity joins the shared ACP pool with isolated session workers, reads per-turn context occupancy and window limits from the language server's `GetCascadeTrajectory`, and queries quota from `RetrieveUserQuotaSummary` with a headless `agy -p /usage --output-format json` fallback. Reason: concurrent conversations need independent settings, ACP emits no `usage_update` for Antigravity, and quota checks must work without a running conversation or model inference cost.
 - 2026-11-17: removed the Windows GUI setup (Setup.cs, setup-action.ps1, scripts/release/build_windows_setup.ps1, the bundle's Setup.exe and `setupGui`); scripts/install/windows/setup.ps1 mirrors scripts/install/unix/setup.sh. Reason: one command-line setup on every OS, so Windows does not carry a second UI to keep in step with the Unix menu.
 - 2026-11-16: added server/lib/self-update.js and scripts/install/windows/update.ps1; the app downloads and installs its own releases (open_filex hands the file to the system). Reason: updating meant a manual download on every device and a host login for every backend; the backend route reuses the host's existing upgrade path instead of a second updater.
 - 2026-12-19: the quota watch no longer polls every five minutes; Claude and Codex each run a keepalive loop that reads usage shortly before and just after its reset and passes the readings to the reset watch, and Codex gained its own keepalive (`ENABLE_CODEX_KEEPALIVE`). Reason: every Codex usage read is a billed Responses request, so the five-minute poll spent quota and CPU all day; one read on each side of a reset gives the watch the same drop.
 - 2026-12-20: Codex usage is read from the free `/backend-api/wham/usage` (as the Codex CLI does) and its keepalive sends a Responses turn read to completion. Reason: Codex keeps only a window with recorded usage, and the old probe dropped the stream after its headers, so the window never started and every read showed a fresh five hours.
 - 2026-11-21: the backend install flow was reviewed across Linux, macOS and Windows. server/scripts/windows-setup.js became setup-status.js, which the Unix agent menu also reads; Windows runs the backend under server/scripts/keep-running.js; Unix update.sh stages, health-checks and rolls back like update.ps1 and restarts through the new release's adapter; Linux registers PM2's boot unit. Reason: Linux did not survive a reboot, a Windows crash stayed down, a failed Unix update could leave a remote host dead, and the two setups had drifted (agent list, port, Quick Tunnel URL handling).
+- 2026-12-25: Claude's questions and plans reach the user through the turn's existing stream and history (`onAsk` in agent-turn.js), setting changes and added messages go to the running Claude process as control requests, and Claude's catalog comes from the CLI's handshake instead of a binary scan. Reason: in a chat nobody could answer, so Claude guessed; a restart per setting change cost seconds and killed background tasks; and a scan cannot know efforts, Auto or Fast. No polling, store or long-running process was added.
 
 ## Review
 
 Last review: 2026-10-29
-Features since last review: 6
+Features since last review: 10
 Last result: Intent OK, Structure OK, Entropy OK, Test value Problem, Documentation OK, Operability OK, Evolution OK, Performance OK; 3 open findings (no test checks that Cursor's process starts with Relay's CURSOR_CONFIG_DIR; history.js background writes never recover after one failed write; json-store overwrites a file it cannot load).
 
 ## Deviations

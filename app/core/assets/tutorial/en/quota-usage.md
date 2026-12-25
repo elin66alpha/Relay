@@ -36,7 +36,7 @@ In solo chat, the current agent's remaining quota shows above the composer (Clau
 ## Notes
 
 - Checks may read and refresh the host's OAuth access tokens, but token values never reach the app.
-- Checks run no model and use no quota.
+- Checks run no model and use no quota. Claude Code also reports its quota with every turn, so the numbers update without a check.
 - Claude and Codex keepalives are on by default; see [Scheduled messages](scheduled-messages.md).
 - With no Antigravity conversation running, Relay runs `agy -p /usage` once and caches the result for five minutes.
 

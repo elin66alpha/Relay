@@ -15,12 +15,15 @@ const SCOPE_SEPARATOR = '\u0000';
 const MAIN_SESSION_ID = 'default';
 const FLUSH_IDLE_MS = 300;
 const FLUSH_MAX_MS = 2000;
+// A reply being written changes many times a second, and a crash ends its turn
+// anyway, so on its own it rewrites the file no more often than this.
+const FLUSH_STREAMING_MS = 10_000;
 
 let cache = null;
 let cacheLoaded = false;
 let dirty = false;
 let flushTimer = null;
-let maxFlushTimer = null;
+let flushBy = Infinity;
 
 // A missing file is a fresh start. A file that exists but cannot be loaded is
 // set aside instead of read as empty, because the next flush would overwrite it.
@@ -97,19 +100,13 @@ function unrefTimer(timer) {
   if (timer && typeof timer.unref === 'function') timer.unref();
 }
 
-function clearFlushTimers() {
-  if (flushTimer) {
-    clearTimeout(flushTimer);
-    flushTimer = null;
-  }
-  if (maxFlushTimer) {
-    clearTimeout(maxFlushTimer);
-    maxFlushTimer = null;
-  }
+function clearFlushTimer() {
+  clearTimeout(flushTimer);
+  flushBy = Infinity;
 }
 
 function flushHistory() {
-  clearFlushTimers();
+  clearFlushTimer();
   if (!dirty) return false;
   saveAll(ensureLoaded());
   dirty = false;
@@ -117,7 +114,7 @@ function flushHistory() {
 }
 
 function flushFromTimer() {
-  clearFlushTimers();
+  clearFlushTimer();
   if (!dirty) return;
   dirty = false;
   saveAllAsync(ensureLoaded()).catch((err) => {
@@ -126,15 +123,14 @@ function flushFromTimer() {
   });
 }
 
-function scheduleFlush() {
+function scheduleFlush({ streaming = false } = {}) {
   dirty = true;
-  if (flushTimer) clearTimeout(flushTimer);
-  flushTimer = setTimeout(flushFromTimer, FLUSH_IDLE_MS);
+  const now = Date.now();
+  flushBy = Math.min(flushBy, now + (streaming ? FLUSH_STREAMING_MS : FLUSH_MAX_MS));
+  const wait = streaming ? flushBy - now : Math.min(FLUSH_IDLE_MS, flushBy - now);
+  clearTimeout(flushTimer);
+  flushTimer = setTimeout(flushFromTimer, wait);
   unrefTimer(flushTimer);
-  if (!maxFlushTimer) {
-    maxFlushTimer = setTimeout(flushFromTimer, FLUSH_MAX_MS);
-    unrefTimer(maxFlushTimer);
-  }
 }
 
 function readHistory(scopeKey) {
@@ -176,7 +172,7 @@ function updateHistoryMessage(scopeKey, messageId, updater) {
   if (!next) return false;
   list[index] = next;
   all[scopeKey] = list;
-  scheduleFlush();
+  scheduleFlush({ streaming: !!(next.metadata && next.metadata.streaming) });
   return true;
 }
 

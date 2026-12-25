@@ -22,6 +22,10 @@ const runCalls = [];
 const purgeCalls = [];
 // Whether each turn was given the task notifier.
 const notifies = [];
+const activeRequests = new Map();
+const TASKS = [{ id: 't1', description: 'npm run dev' }];
+const steered = [];
+const interactive = [];
 const resolveChatSession = (_contextKey, id) =>
   sessions.find((session) => session.id === (id || 'default'));
 let server;
@@ -33,7 +37,16 @@ before(async () => {
   app.use(createChatRouter({
     DEFAULT_AGENT: 'claude',
     MAX_PROMPT_BYTES,
-    activeRequests: new Map(),
+    activeRequests,
+    agentTasks: () => TASKS,
+    steerAgent: (...args) => {
+      steered.push(args);
+      return true;
+    },
+    stopAgentTask: async (agentKey, _scopeKey, taskId) => {
+      if (taskId === 'broken') throw new Error('the process is gone');
+      return agentKey === 'claude' && taskId === 't1';
+    },
     runningScopes: new Set(),
     scopeChains: new Map(),
     normalizeDeviceId: () => '',
@@ -101,8 +114,9 @@ before(async () => {
       const index = list.findIndex((message) => message.id === id);
       list[index] = updater(list[index]);
     },
-    async runAgentTurn({ agentKey, prompt, responder, notifyTaskCompletion }) {
+    async runAgentTurn({ agentKey, prompt, responder, notifyTaskCompletion, ...options }) {
       runCalls.push({ agentKey, prompt });
+      interactive.push(options.interactive);
       notifies.push(typeof notifyTaskCompletion === 'function');
       responder.json({ ok: true });
       return prompt === '/compact'
@@ -197,6 +211,7 @@ test('history belongs to the requested workdir, agent, and session', async () =>
       session: resolveChatSession('', sessionId),
       messages: histories.get(scopeKeyFor(agent, workdir, sessionId)),
       contextWindow: null,
+      tasks: TASKS,
     });
   }
 });
@@ -272,4 +287,78 @@ test('a hidden swarm session turn sends no notification of its own', async () =>
   await api('POST', '/api/chat', { prompt: 'member turn', sessionId: 'swarm-1' });
   // The coordinating backend notifies once for the whole round instead.
   assert.deepEqual(notifies, [true, false]);
+});
+
+// A turn of `workdir` that waits on `ask`; returns what it was answered.
+function waitingTurn(ask, extra) {
+  const answers = [];
+  activeRequests.set('r1', {
+    requestId: 'r1',
+    agent: agents.claude,
+    scopeKey: 'scope',
+    scopeWorkdir: WORKDIR,
+    running: true,
+    ask: ask && { ...ask, settle: (answer) => answers.push(answer) },
+    ...extra,
+  });
+  return answers;
+}
+
+const ask = {
+  id: 'ask-1',
+  questions: [
+    { question: 'Color?', options: [{ label: 'Red' }, { label: 'Blue' }] },
+    { question: 'Sizes?', multiSelect: true, options: [{ label: 'S' }, { label: 'L' }] },
+  ],
+};
+
+test('an answer has to pick what was offered or use its own words', async () => {
+  const answers = waitingTurn(ask);
+  const answer = async (body, workdir) =>
+    (await api('POST', '/api/chat/answer', { requestId: 'r1', askId: 'ask-1', ...body }, workdir)).status;
+
+  assert.equal(await answer({ choices: [['Red'], ['S', 'L']] }), 200);
+  assert.equal(await answer({ text: ' Green ' }), 200);
+  assert.deepEqual(answers.splice(0), [{ choices: [['Red'], ['S', 'L']] }, { text: 'Green' }]);
+
+  for (const choices of [undefined, [['Red']], [['Green'], ['S']], [['Red', 'Blue'], ['S']], [[], ['S']], ['Red', 'S']]) {
+    assert.equal(await answer({ choices }), 400, JSON.stringify(choices));
+  }
+  assert.equal(await answer({ text: 'x'.repeat(MAX_PROMPT_BYTES + 1) }), 413);
+  assert.equal(await answer({ askId: 'old', text: 'late' }), 409);
+  assert.equal(await answer({ requestId: 'other', text: 'x' }), 404);
+  assert.equal(await answer({ text: 'x' }, '/tmp/elsewhere'), 404, 'another work directory');
+  assert.deepEqual(answers, []);
+});
+
+test('a message joins only a turn that is running', async () => {
+  const steer = async (body) => (await api('POST', '/api/chat/steer', { requestId: 'r1', prompt: 'also this', ...body })).status;
+  waitingTurn(null);
+  assert.equal(await steer(), 200);
+  assert.deepEqual(steered.splice(0), [['claude', 'scope', 'also this']]);
+  assert.equal(await steer({ prompt: ' ' }), 400);
+  waitingTurn(null, { running: false });
+  assert.equal(await steer(), 409, 'still queued');
+  waitingTurn(null, { cancelled: true });
+  assert.equal(await steer(), 409, 'being stopped');
+  waitingTurn(null, { group: true });
+  assert.equal(await steer(), 404, 'a Swarm round');
+  assert.deepEqual(steered, []);
+  activeRequests.clear();
+});
+
+test('history lists the background tasks and one can be stopped', async () => {
+  const history = await (await api('GET', '/api/history?agent=claude')).json();
+  assert.deepEqual(history.tasks, TASKS);
+  const stop = async (taskId) => (await api('POST', '/api/chat/tasks/stop', { agent: 'claude', taskId })).status;
+  assert.equal(await stop('t1'), 200);
+  assert.equal(await stop('gone'), 404);
+  assert.equal(await stop('broken'), 404);
+});
+
+test('only an app that says so is shown questions', async () => {
+  interactive.length = 0;
+  await api('POST', '/api/chat', { agent: 'claude', prompt: 'hi' });
+  await api('POST', '/api/chat', { agent: 'claude', prompt: 'hi', interactive: true });
+  assert.deepEqual(interactive, [false, true]);
 });

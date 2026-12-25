@@ -4,12 +4,31 @@ const { randomUUID } = require('crypto');
 const express = require('express');
 const { boundedInteger } = require('../lib/bounded-integer');
 
+// Whether `choices` picks from what was offered: one label per question, or more
+// where the question allows it.
+function areChoices(questions, choices) {
+  return (
+    Array.isArray(choices) &&
+    choices.length === questions.length &&
+    questions.every(({ options, multiSelect }, index) => {
+      const picked = choices[index];
+      return (
+        Array.isArray(picked) &&
+        picked.length > 0 &&
+        (multiSelect || picked.length === 1) &&
+        picked.every((label) => options.some((option) => option.label === label))
+      );
+    })
+  );
+}
+
 module.exports = function createChatRouter(ctx) {
   const {
     DEFAULT_AGENT,
     MAX_PROMPT_BYTES,
     activeRequests,
     agentRequiredOrUnknownError,
+    agentTasks,
     agentTurnDependencies,
     backgroundTurnHandler,
     broadcastScope,
@@ -38,10 +57,51 @@ module.exports = function createChatRouter(ctx) {
     sendWorkdirError,
     sessionContextKeyFor,
     sessionPayload,
+    steerAgent,
+    stopAgentTask,
     touchChatSession,
     updateHistoryMessage,
   } = ctx;
   const router = express.Router();
+
+  // False after answering a prompt the backend does not take.
+  function acceptsPrompt(prompt, res) {
+    if (!prompt) {
+      res.status(400).json({ error: 'prompt is required' });
+      return false;
+    }
+    if (Buffer.byteLength(prompt, 'utf8') > MAX_PROMPT_BYTES) {
+      res.status(413).json({ error: 'prompt exceeds the size limit', code: 'PROMPT_TOO_LARGE' });
+      return false;
+    }
+    return true;
+  }
+
+  // The unfinished turn a request names, or null after answering why not.
+  // Shared sessions: any device currently in the same work directory may act on
+  // the turn, not just the device that started it.
+  function activeTurn(req, res) {
+    const requestId = String(req.body.requestId || '').trim();
+    if (!requestId) {
+      res.status(400).json({ error: 'requestId is required' });
+      return null;
+    }
+    const runState = activeRequests.get(requestId);
+    // A group round shares activeRequests but has no single agent; it is cancelled
+    // through /api/group/chat/cancel, so ignore it here.
+    let found = !!runState && !runState.group;
+    if (found && runState.scopeWorkdir) {
+      try {
+        found = runState.scopeWorkdir === requestWorkdir(req);
+      } catch (err) {
+        sendWorkdirError(res, err);
+        return null;
+      }
+    }
+    if (found) return runState;
+    res.status(404).json({ error: 'request not found', code: 'REQUEST_NOT_FOUND' });
+    return null;
+  }
 
   router.post('/api/chat', async (req, res) => {
     const agentKey = String(req.body.agent || DEFAULT_AGENT).trim();
@@ -50,15 +110,7 @@ module.exports = function createChatRouter(ctx) {
     const requestedSessionId = String(req.body.sessionId || '').trim();
     const recordHistory = req.body.recordHistory !== false;
     const deviceId = normalizeDeviceId(req.get('x-device-id'));
-    if (!prompt) {
-      return res.status(400).json({ error: 'prompt is required' });
-    }
-    if (Buffer.byteLength(prompt, 'utf8') > MAX_PROMPT_BYTES) {
-      return res.status(413).json({
-        error: 'prompt exceeds the size limit',
-        code: 'PROMPT_TOO_LARGE',
-      });
-    }
+    if (!acceptsPrompt(prompt, res)) return;
     const scope = resolveAgentScope(req, res, {
       agentKey,
       sessionId: requestedSessionId,
@@ -101,6 +153,7 @@ module.exports = function createChatRouter(ctx) {
         contextKey,
         dependencies: agentTurnDependencies(),
         deviceId,
+        interactive: req.body.interactive === true,
         // A hidden swarm session's turn belongs to a round on another
         // backend, which sends that round's one notification.
         notifyTaskCompletion: chatSession.kind === 'swarm' ? undefined : notifyTaskCompletion,
@@ -139,34 +192,9 @@ module.exports = function createChatRouter(ctx) {
   });
 
   router.post('/api/chat/cancel', (req, res) => {
-    const requestId = String(req.body.requestId || '').trim();
-    if (!requestId) {
-      return res.status(400).json({ error: 'requestId is required' });
-    }
-
-    const runState = activeRequests.get(requestId);
-    // A group round shares activeRequests but has no single agent; it is cancelled
-    // through /api/group/chat/cancel, so ignore it here.
-    if (!runState || runState.group) {
-      return res.status(404).json({
-        error: 'request not found',
-        code: 'REQUEST_NOT_FOUND',
-      });
-    }
-    // Shared sessions: any device currently in the same work directory may cancel
-    // the turn, not just the device that started it.
-    let workdir;
-    try {
-      workdir = requestWorkdir(req);
-    } catch (err) {
-      return sendWorkdirError(res, err);
-    }
-    if (runState.scopeWorkdir && runState.scopeWorkdir !== workdir) {
-      return res.status(404).json({
-        error: 'request not found',
-        code: 'REQUEST_NOT_FOUND',
-      });
-    }
+    const runState = activeTurn(req, res);
+    if (!runState) return undefined;
+    const { requestId } = runState;
 
     runState.cancelled = true;
     if (!runState.cancelEventSent) {
@@ -181,6 +209,54 @@ module.exports = function createChatRouter(ctx) {
     }
     runState.abortController.abort();
     return res.json({ ok: true, requestId });
+  });
+
+  // Answers the question a turn is waiting on: `choices` holds the picked labels
+  // of each question, `text` an answer in the user's own words.
+  router.post('/api/chat/answer', (req, res) => {
+    const runState = activeTurn(req, res);
+    if (!runState) return undefined;
+    const { ask } = runState;
+    if (!ask || ask.id !== req.body.askId) {
+      return res.status(409).json({ error: 'the question is no longer open', code: 'ASK_CLOSED' });
+    }
+    const text = String(req.body.text || '').trim();
+    if (text) {
+      if (!acceptsPrompt(text, res)) return undefined;
+      ask.settle({ text });
+    } else if (areChoices(ask.questions, req.body.choices)) {
+      ask.settle({ choices: req.body.choices });
+    } else {
+      return res.status(400).json({ error: 'pick one of the offered choices' });
+    }
+    return res.json({ ok: true });
+  });
+
+  // Adds a message to the turn that is running instead of queueing it behind.
+  router.post('/api/chat/steer', (req, res) => {
+    const runState = activeTurn(req, res);
+    if (!runState) return undefined;
+    const text = String(req.body.prompt || '').trim();
+    if (!acceptsPrompt(text, res)) return undefined;
+    const { agent, cancelled, running, scopeKey } = runState;
+    if (cancelled || !running || !steerAgent(agent.key, scopeKey, text)) {
+      return res.status(409).json({ error: 'the turn takes no message now', code: 'NOT_STEERABLE' });
+    }
+    return res.json({ ok: true });
+  });
+
+  router.post('/api/chat/tasks/stop', async (req, res) => {
+    const scope = resolveAgentScope(req, res, {
+      agentKey: String(req.body.agent || '').trim(),
+      sessionId: String(req.body.sessionId || '').trim(),
+      agentError: agentRequiredOrUnknownError,
+    });
+    if (!scope) return undefined;
+    const stopped = await stopAgentTask(
+      scope.agent.key, scope.scopeKey, String(req.body.taskId || ''),
+    ).catch(() => false);
+    if (!stopped) return res.status(404).json({ error: 'task not found', code: 'TASK_NOT_FOUND' });
+    return res.json({ ok: true });
   });
 
   // Return the stored conversation for this work directory + agent + chat session
@@ -213,6 +289,7 @@ module.exports = function createChatRouter(ctx) {
       contextWindow: contextWindowFor(
         agent.key, getSettings(agent.key, scopeKey, contextKey).model,
       ),
+      tasks: agentTasks(agent.key, scopeKey),
     });
   });
 

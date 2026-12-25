@@ -379,6 +379,27 @@ async function getClaudeUsage() {
   });
 }
 
+// Every Claude turn reports the account's windows, so a turn refreshes the quota
+// without a query. The plan name comes only from a query, so the first reading
+// is left to one.
+function rememberClaudeLimits(info) {
+  const latest = fallbackRecord('claude', claudeCache);
+  const windows = Object.entries((info && info.unifiedWindows) || {}).filter(
+    ([, { utilization, resetsAt }]) => Number.isFinite(utilization) && Number.isFinite(resetsAt),
+  );
+  if (!latest || !windows.length) return;
+  const data = { ...latest.value.data };
+  for (const [name, { utilization, resetsAt }] of windows) {
+    data[name] = {
+      utilization: Math.round(utilization * 100),
+      resets_at: new Date(resetsAt * 1000).toISOString(),
+    };
+  }
+  rememberUsageSuccess('claude', { ...latest.value, data }, (cache) => {
+    claudeCache = cache;
+  });
+}
+
 // Claude's five-hour window only exists while it is running: once it lapses the
 // usage API reports `resets_at: null` until the next real turn, which the app can
 // only show as "unknown". The usage read is free, so we send a minimal turn
@@ -1221,6 +1242,7 @@ module.exports = {
   answerAgyInteraction,
   cancelAgyInvocation,
   getClaudeUsage,
+  rememberClaudeLimits,
   getCodexUsage,
   cursorUsageFromBodies,
   invalidateUsageCache,

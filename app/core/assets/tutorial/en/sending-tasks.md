@@ -3,7 +3,7 @@ title: Send tasks, queue and stop
 category: Chat
 order: 340
 summary: How replies stream, how messages queue, how to stop a turn, and replies that arrive on their own.
-keywords: send, stop, cancel, queue, background, thinking, steps, streaming
+keywords: send, stop, cancel, queue, send now, steer, background, thinking, steps, streaming
 ---
 
 ## Writing a good task
@@ -23,6 +23,8 @@ Leaving the page, switching to another session or closing the app does not stop 
 ## Queueing
 
 One session runs one turn at a time. While a reply is running you can still type a follow-up; it shows as **Queued** and is sent when the current turn finishes. Different sessions and agents never wait for each other.
+
+With Claude Code a queued message also has **Send now**: it goes into the running turn, where Claude reads it after its current step. The reply quotes it. If the turn was just ending, a new reply answers it.
 
 ## Stop
 
@@ -45,5 +47,6 @@ When no device is viewing the workspace, a finished task sends a notification (t
 ## Errors
 
 - **Needs login on the backend host**: sign in to that CLI on the host; see [Agent status and sign-in](agent-status.md).
+- **Stopped with an error**: the turn failed after it had written something; the last lines say why. A turn that failed before writing shows its reason in red with Retry.
 - **Still handling the previous message**: try again shortly.
 - A turn longer than `AGENT_TIMEOUT_MS` (60 minutes by default) is ended.

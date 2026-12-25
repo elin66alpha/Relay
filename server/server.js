@@ -21,6 +21,10 @@ const {
   shutdownPools,
   inspectCodexAccount,
   refreshAgentModels,
+  agentCommands,
+  agentTasks,
+  stopAgentTask,
+  steerAgent,
 } = require('./lib/agents');
 const {
   WorkdirError,
@@ -550,6 +554,7 @@ function agentTurnDependencies() {
     runAgent,
     runningScopes,
     scopeChains,
+    setSettings,
     touchChatSession,
     updateHistoryMessage,
     upsertHistoryMessage,
@@ -593,8 +598,10 @@ const routeContext = {
   WEB_BUILD_DIR,
   activeRequests,
   agentPayload,
+  agentCommands,
   agentRequiredError,
   agentRequiredOrUnknownError,
+  agentTasks,
   agentTurnDependencies,
   alwaysOnSessions,
   backendVersion,
@@ -677,6 +684,8 @@ const routeContext = {
   setGroupWorkdir,
   setSettings,
   startBackendUpdate,
+  steerAgent,
+  stopAgentTask,
   streamUploadToFile,
   terminalManager,
   touchChatSession,
@@ -764,14 +773,12 @@ const server = app.listen(PORT, HOST, () => {
   // per agent is synchronous, so priming it now keeps the first chat turn and
   // options fetch fast.
   setImmediate(() => {
-    for (const agent of ['claude', 'codex']) {
-      try {
-        describeAgent(agent);
-      } catch (_err) {
-        // Best-effort; discovery falls back to the static catalog at call time.
-      }
+    try {
+      describeAgent('codex');
+    } catch (_err) {
+      // Best-effort; discovery falls back to the static catalog at call time.
     }
-    for (const agent of ['cursor', 'opencode', 'hermes', 'agy']) refreshAgentModels(agent);
+    for (const agent of ['claude', 'cursor', 'opencode', 'hermes', 'agy']) refreshAgentModels(agent);
   });
   if (PUBLIC_BASE_URL) {
     console.log(`public tunnel URL: ${PUBLIC_BASE_URL}`);

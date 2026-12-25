@@ -26,6 +26,8 @@ function fakeSdk() {
       prompts: [],
       closed: false,
       interrupted: 0,
+      // Settings changed on the running session, in order.
+      changes: [],
       hang: hangNext || hangAll,
       sessionId: options.resume || `sess-${spawned.length + 1}`,
     };
@@ -77,6 +79,16 @@ function fakeSdk() {
       async getContextUsage() {
         return { totalTokens: 1200 * session.prompts.length, maxTokens: 200000 };
       },
+      async setModel(model) {
+        session.changes.push(model);
+      },
+      async applyFlagSettings(settings) {
+        session.changes.push(settings);
+      },
+      async setPermissionMode(mode) {
+        session.changes.push(mode);
+        return { mode: sdk.forcedMode || mode };
+      },
       async interrupt() {
         session.interrupted += 1;
         session.hang = false;
@@ -124,7 +136,6 @@ function send(pool, key, prompt, extra = {}) {
     prompt,
     cwd: '/w',
     sdkOptions: { model: 'm' },
-    optionsKey: 'k1',
     onMessage: () => {},
     ...extra,
   });
@@ -145,18 +156,42 @@ test('a second turn reuses the live session instead of spawning again', async ()
   await pool.shutdown();
 });
 
-test('changed settings restart the process and resume the same conversation', async () => {
+test('changed settings apply to the live session', async () => {
   const sdk = fakeSdk();
   const pool = makePool(sdk);
-  await send(pool, 'a', 'one');
-  await send(pool, 'a', 'two', { optionsKey: 'k2', sdkOptions: { model: 'other' } });
-  assert.equal(sdk.spawned.length, 2);
+  const plan = { model: 'm', effort: 'high', permissionMode: 'plan', settings: { fastMode: false } };
+  await send(pool, 'a', 'one', { sdkOptions: plan });
+  await send(pool, 'a', 'two', { sdkOptions: plan });
+  assert.deepEqual(sdk.spawned[0].changes, [], 'nothing changed');
+  await send(pool, 'a', 'three', {
+    sdkOptions: { model: 'm2', permissionMode: 'auto', settings: { fastMode: true } },
+  });
+  assert.deepEqual(sdk.spawned[0].changes, [
+    'm2', { enableWorkflows: null, fastMode: true, effortLevel: null }, 'auto',
+  ]);
+  assert.equal(sdk.spawned.length, 1, 'the process and its background tasks stay');
+  await pool.shutdown();
+});
+
+test('a change the live session cannot take restarts it into the same conversation', async () => {
+  const sdk = fakeSdk();
+  const pool = makePool(sdk);
+  const options = (permissionMode, extra) => ({ sdkOptions: { model: 'm', permissionMode, ...extra } });
+  await send(pool, 'a', 'one', options('plan'));
+  // Full bypass has to be acknowledged when the process starts.
+  await send(pool, 'a', 'two', options('bypassPermissions', { allowDangerouslySkipPermissions: true }));
   assert.equal(sdk.spawned[0].closed, true, 'old process closed');
   assert.equal(
     sdk.spawned[1].options.resume,
     'sess-1',
     'restart resumes the conversation the user was in',
   );
+  // Nor may a session run a wider tier than the one chosen.
+  await send(pool, 'a', 'three', options('auto'));
+  sdk.forcedMode = 'auto';
+  await send(pool, 'a', 'four', options('plan'));
+  assert.equal(sdk.spawned.length, 4);
+  assert.equal(sdk.spawned[3].options.permissionMode, 'plan');
   await pool.shutdown();
 });
 
@@ -447,8 +482,8 @@ function recordBackground() {
   const firstStarted = new Promise((resolve) => {
     started = resolve;
   });
-  const onBackgroundTurn = ({ notices }) => {
-    const turn = { notices, messages: [], result: null, error: null };
+  const onBackgroundTurn = ({ notices, asked }) => {
+    const turn = { notices, asked, messages: [], result: null, error: null };
     let settle;
     turn.settled = new Promise((resolve) => {
       settle = resolve;
@@ -494,6 +529,7 @@ test('a turn Claude runs on its own while idle is handed to onBackgroundTurn', a
   await send(pool, 'a', 'one', { onBackgroundTurn: bg.onBackgroundTurn });
   await (await bg.firstStarted).settled;
   assert.equal(bg.turns.length, 1);
+  assert.equal(bg.turns[0].asked, false);
   assert.deepEqual(
     bg.turns[0].notices.map((item) => item.summary),
     ['sleep finished'],
@@ -689,4 +725,203 @@ test('toggling always-on keeps the same Claude process without restart and exemp
   assert.equal(pool.stats().live, 0, 'closes normally once unmarked and idle');
   assert.equal(sdk.spawned[0].closed, true);
   await pool.shutdown();
+});
+
+// A session whose messages the test sends itself.
+function manualSdk(replies = {}) {
+  const queued = [];
+  let wake = () => {};
+  const sdk = { prompts: [], calls: [], options: null, closed: false };
+  sdk.say = (message) => {
+    queued.push({ session_id: 's', ...message });
+    wake();
+  };
+  sdk.response = (id) => sdk.say({ type: 'stream_event', event: { type: 'message_start', message: { id } } });
+  sdk.result = (message, extra) =>
+    sdk.say({ type: 'result', subtype: 'success', result: 'ok', user_message_uuid: message.uuid, ...extra });
+  sdk.query = ({ prompt, options }) => {
+    sdk.options = options;
+    (async () => {
+      for await (const message of prompt) sdk.prompts.push(message);
+    })();
+    const iterator = (async function* read() {
+      while (!sdk.closed) {
+        while (queued.length) yield queued.shift();
+        await new Promise((resolve) => {
+          wake = resolve;
+        });
+      }
+    })();
+    const session = {
+      [Symbol.asyncIterator]: () => iterator,
+      close() {
+        sdk.closed = true;
+        wake();
+      },
+    };
+    for (const name of [
+      'interrupt', 'cancelAsyncMessage', 'stopTask', 'setModel', 'applyFlagSettings',
+      'setPermissionMode', 'initializationResult', 'reinitialize',
+    ]) {
+      session[name] = async (...args) => {
+        sdk.calls.push([name, ...args]);
+        return typeof replies[name] === 'function' ? replies[name](sdk) : replies[name];
+      };
+    }
+    return session;
+  };
+  return sdk;
+}
+
+// Long enough for everything already sent to be read.
+const settled = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+test('a message added to a running turn shows before the next response and is not answered twice', async () => {
+  const sdk = manualSdk();
+  const pool = makePool(sdk);
+  assert.equal(pool.steer('a', 'more', '> more'), false, 'nothing runs yet');
+  const seen = [];
+  const turn = send(pool, 'a', 'one', { onMessage: (message) => seen.push(message) });
+  await settled();
+  sdk.response('m1');
+  await settled();
+  assert.equal(pool.steer('a', 'more', '> more'), true);
+  sdk.say({ type: 'assistant', message: { id: 'm1', content: [] } });
+  sdk.response('m2');
+  // One result answers both, and names either.
+  await settled();
+  sdk.result(sdk.prompts[1], { user_message_uuids: sdk.prompts.map((prompt) => prompt.uuid) });
+  assert.equal((await turn).result.result, 'ok');
+  assert.deepEqual(sdk.prompts.map((prompt) => prompt.message.content), ['one', 'more']);
+  assert.deepEqual(
+    seen.map((message) => message.text || message.type),
+    ['stream_event', 'assistant', '> more', 'stream_event'],
+  );
+  assert.equal(pool.steer('a', 'late', '> late'), false, 'the turn is over');
+  await pool.shutdown();
+});
+
+test('stopping a turn takes back a message Claude has not read', async () => {
+  const sdk = manualSdk({ interrupt: (self) => ({ still_queued: self.prompts.map((prompt) => prompt.uuid) }) });
+  const pool = makePool(sdk);
+  const controller = new AbortController();
+  const seen = [];
+  const turn = send(pool, 'a', 'one', {
+    signal: controller.signal, onMessage: (message) => seen.push(message.text),
+  });
+  await settled();
+  pool.steer('a', 'more', '> more');
+  await settled();
+  controller.abort();
+  await settled();
+  sdk.result(sdk.prompts[0], { is_error: true });
+  await assert.rejects(turn, { code: 'AGENT_CANCELLED' });
+  assert.deepEqual(
+    sdk.calls.filter(([name]) => name === 'cancelAsyncMessage'),
+    [['cancelAsyncMessage', sdk.prompts[1].uuid]],
+    'only the added message, not one that waits its turn',
+  );
+  assert.deepEqual(seen, ['> more'], 'what was typed stays in the reply');
+  await pool.shutdown();
+});
+
+test('a message Claude reads after the turn ended opens a turn of its own', async () => {
+  const sdk = manualSdk();
+  const pool = makePool(sdk);
+  const { onBackgroundTurn, firstStarted } = recordBackground();
+  const turn = send(pool, 'a', 'one', { onBackgroundTurn });
+  await settled();
+  pool.steer('a', 'more', '> more');
+  await settled();
+  sdk.result(sdk.prompts[0]);
+  await turn;
+  // A subagent still at work is not Claude answering.
+  sdk.say({ type: 'assistant', parent_tool_use_id: 'tool', message: { id: 'sub', content: [] } });
+  sdk.response('m2');
+  const background = await firstStarted;
+  sdk.result(sdk.prompts[1]);
+  await background.settled;
+  assert.equal(background.asked, true, 'the user asked for this one');
+  assert.deepEqual(background.messages.map((message) => message.text || message.type), ['> more', 'stream_event']);
+  await pool.shutdown();
+});
+
+test('waiting for an answer does not use up the time limit of a turn', async () => {
+  const sdk = manualSdk();
+  const pool = makePool(sdk, { turnTimeoutMs: 60 });
+  const asked = [];
+  const turn = send(pool, 'a', 'one', {
+    canUseTool: async (name, input, { background }) => {
+      asked.push([name, background]);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await settled();
+  const answer = await sdk.options.canUseTool('AskUserQuestion', { q: 1 }, { signal: null });
+  assert.deepEqual(answer, { behavior: 'allow', updatedInput: { q: 1 } });
+  sdk.result(sdk.prompts[0]);
+  assert.equal((await turn).result.subtype, 'success');
+  assert.deepEqual(asked, [['AskUserQuestion', false]]);
+  await pool.shutdown();
+});
+
+test('the turn after an approved plan runs on the tier chosen for it', async () => {
+  const sdk = manualSdk();
+  const pool = makePool(sdk);
+  const sdkOptions = { model: 'm', permissionMode: 'plan' };
+  const updatedPermissions = [{ type: 'setMode', mode: 'auto', destination: 'session' }];
+  const first = send(pool, 'a', 'one', {
+    sdkOptions, canUseTool: async () => ({ behavior: 'allow', updatedPermissions }),
+  });
+  await settled();
+  await sdk.options.canUseTool('ExitPlanMode', {}, { signal: null });
+  sdk.result(sdk.prompts[0]);
+  await first;
+  const second = send(pool, 'a', 'two', { sdkOptions });
+  await settled();
+  sdk.result(sdk.prompts[1]);
+  await second;
+  assert.deepEqual(sdk.calls.at(-1), ['setPermissionMode', 'plan']);
+  await pool.shutdown();
+});
+
+test('background tasks are listed from what the CLI reports, and can be stopped', async () => {
+  const sdk = manualSdk();
+  const limits = [];
+  const pool = makePool(sdk, { onRateLimit: (info) => limits.push(info) });
+  const turn = send(pool, 'a', 'one');
+  await settled();
+  sdk.say({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } });
+  sdk.say({
+    type: 'system',
+    subtype: 'background_tasks_changed',
+    tasks: [{ task_id: 't1', description: 'npm run dev' }, { task_id: 't2', ambient: true }],
+  });
+  // A command in the foreground is a task too, but not a background one.
+  sdk.say({ type: 'system', subtype: 'task_started', task_id: 't3' });
+  sdk.result(sdk.prompts[0]);
+  await turn;
+  assert.deepEqual(pool.tasks('a').map((task) => task.task_id), ['t1']);
+  assert.deepEqual(pool.tasks('b'), []);
+  assert.equal(await pool.stopTask('a', 't2'), false);
+  assert.equal(await pool.stopTask('a', 't1'), true);
+  assert.deepEqual(sdk.calls.at(-1), ['stopTask', 't1']);
+  assert.deepEqual(limits, [{ status: 'allowed' }]);
+  await pool.shutdown();
+});
+
+test('inspecting reports what the CLI offers and nothing about the account', async () => {
+  const offer = { models: [{ value: 'm' }], commands: [{ name: 'review' }] };
+  const sdk = manualSdk({
+    initializationResult: { ...offer, account: { email: 'someone' } },
+    reinitialize: { fast_mode_disabled_reason: 'free', account: { email: 'someone' } },
+  });
+  const pool = makePool(sdk, { fastCheckMs: 1 });
+  assert.deepEqual(await pool.inspect({ cwd: '/w' }), offer);
+  assert.equal(sdk.closed, true, 'the process does not stay');
+  assert.deepEqual(await pool.inspect({ cwd: '/w', fast: true }), { ...offer, fastOff: 'free' });
+  assert.equal(sdk.options.persistSession, false);
+  assert.deepEqual(sdk.prompts, [], 'it never gets a prompt');
+  assert.equal(pool.stats().live, 0);
 });

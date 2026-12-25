@@ -369,6 +369,24 @@ session cap can still evict it. Ordinary background shell exits do not wake
 Codex. Stop also prevents native Codex mail from automatically waking that
 interrupted thread until another user turn.
 
+Claude Code can wait for a person in two cases: it asks a question
+(`AskUserQuestion`) or it has finished a plan on the Plan only tier. Both show
+as a card in the running reply on every device with that chat open. A choice or
+a typed message answers it and the same turn goes on; approving a plan picks
+the permission tier it runs on, which is saved for the session. When no device
+has the workspace open, the task notification says that an answer is needed.
+Only turns sent by a client that can show the card wait, for at most 30
+minutes; after that, and in Swarms, scheduled messages, background replies and
+Relay MCP, Claude is told that nobody is there and decides or ends its turn. The
+question lives in backend memory with its turn, so a backend restart ends both.
+
+A message queued behind a running Claude turn has **Send now**: Claude reads it
+after its current tool call, and the reply quotes it there. If the turn was
+already ending, it runs as a turn of its own. While Claude has background tasks,
+their count shows beside the context meter and opens a list with Stop per task.
+Typing `/` in the composer lists the slash commands Claude Code offers in that
+workspace; the list is read once and kept for ten minutes.
+
 Antigravity background replies woken by timers, subagents, or background
 commands use the same solo-chat flow and can be stopped with Stop. Relay
 watches the isolated worker's language-server trajectory while the chat is idle,
@@ -474,7 +492,9 @@ Agent controls are capability-aware:
 
 Fast mode defaults off, may use more quota or cost more, and is visible only in
 the solo-chat composer. Relay sends an explicit Claude `fastMode` setting,
-Codex `serviceTier`, or Cursor `fast` option on every turn. Availability still depends on
+Codex `serviceTier`, or Cursor `fast` option on every turn. Claude Code reports
+whether the account and model have it; when not, the switch is off and says why.
+Availability still depends on
 the selected model, CLI version, account, and provider. Swarm storage can retain
 the field, but the current Swarm form exposes only model, effort, and permission.
 
@@ -489,8 +509,16 @@ otherwise refuses in SDK sessions. Plan approves nothing. It needs Claude Code
 Swarm members always run with it off, because a workflow answers in a background
 turn, which a Swarm does not receive.
 
-Claude settings are fixed for the life of its per-conversation SDK process, so
-a change restarts that process and resumes the same conversation. OpenCode
+Claude Code starts on **Bypass** with Medium effort (Auto-accept edits on an
+isolated install). Its **Auto** tier lets Claude check each action and refuse
+risky ones; an isolated install does not offer it, and a model without it uses
+Auto-accept edits. What a tier refuses shows as `Blocked` among the steps.
+Settings already saved for a session do not change with the defaults.
+
+Claude settings apply to the running process before the next turn, so
+background tasks keep running. Changing to or from Bypass, or turning on
+Ultracode under Auto-accept edits, restarts the process and resumes the same
+conversation. OpenCode
 and Hermes settings apply over ACP without restarting their shared process.
 Cursor applies a model, effort and speed to a whole process, so each distinct
 choice runs in a Cursor process of its own (conversations with the same choice
@@ -501,6 +529,10 @@ defaults; login is still the host's `agent login`. Codex
 applies model, effort, and service tier per turn; changing its sandbox reopens
 the thread while resuming the same conversation, without respawning the shared
 app-server process.
+
+Claude models, their effort levels, and Auto and Fast availability come from the
+installed CLI at backend startup, after a CLI update, and when the picker opens
+(at most every ten minutes); reading them sends no prompt.
 
 Codex model and reasoning choices come from the installed CLI's structured
 catalog and keep each model's advertised order/default. Updating Codex clears
@@ -657,6 +689,8 @@ card fills in as soon as its source answers. The solo-chat composer also pins
 the active agent's remaining quota above the input for Claude Code, Codex, and Cursor; it
 reads the same per-source endpoint when the agent changes and after each turn,
 at most once a minute per agent, matching the backend's one-minute usage cache.
+Claude Code reports both windows with every turn, and the backend keeps that
+reading instead of asking again.
 Cursor reads the host auth file (or exchanges `CURSOR_API_KEY`) and asks Cursor's
 dashboard for included usage. An X plan such as Premium is one weekly pool; an
 older Cursor plan is two pools, Cursor models and API models. The query does not
@@ -702,8 +736,11 @@ All HTTP `/api/*` endpoints require the imported bearer token. The terminal
 WebSocket upgrade requires the short-lived ticket created by its HTTP endpoint.
 
 - Metadata/auth: health, client auth status, agents and their auth state, agent
-  options/settings/version/update, diagnostics, device tokens, and shared events.
-- Chat: chat, cancellation, history, history search/export, and clear session.
+  options/settings/commands/version/update, diagnostics, device tokens, and shared events.
+- Chat: chat, cancellation, history, history search/export, and clear session;
+  answering an open question (`POST /api/chat/answer`), adding a message to a
+  running turn (`POST /api/chat/steer`), and stopping a background task
+  (`POST /api/chat/tasks/stop`).
 - Named sessions: list/create, set active, rename (`POST /api/sessions/rename`),
   delete, and always-on pins (`GET /api/sessions/always-on`,
   `POST /api/sessions/always-on`, `POST /api/sessions/always-on/remove`).

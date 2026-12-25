@@ -700,6 +700,12 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
           itemBuilder: (BuildContext ctx, int index) {
             if (switchGroup != null && index == 0) {
               final bool isFast = switchGroup == 'fast';
+              final String? noFast = isFast
+                  ? all
+                      .where((AgentOption option) => option.id == _modelId)
+                      .firstOrNull
+                      ?.noFast
+                  : null;
               return SwitchListTile(
                 contentPadding: const EdgeInsets.symmetric(
                   horizontal: 20,
@@ -709,10 +715,14 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
                     Icon(isFast ? Icons.bolt_rounded : Icons.hub_outlined),
                 title: Text(isFast ? l10n.agentFastMode : l10n.agentUltracode),
                 subtitle: Text(
-                  isFast ? l10n.agentFastModeHint : l10n.agentUltracodeHint,
+                  noFast != null
+                      ? l10n.agentNoFast(noFast)
+                      : isFast
+                          ? l10n.agentFastModeHint
+                          : l10n.agentUltracodeHint,
                 ),
-                value: _switchEnabled,
-                onChanged: _savingSwitch || _saving
+                value: _switchEnabled && noFast == null,
+                onChanged: _savingSwitch || _saving || noFast != null
                     ? null
                     : (bool enabled) => _toggleSwitch(switchGroup, enabled),
               );

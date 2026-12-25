@@ -198,6 +198,24 @@ void main() {
     expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
   });
 
+  testWidgets('the Fast switch is off and says why where Fast cannot run', (
+    WidgetTester tester,
+  ) async {
+    final _OptionsBackendClient backend =
+        _OptionsBackendClient(noFast: 'extra_usage_disabled')..fast = true;
+    await pumpControls(tester, backend);
+
+    await tester.tap(find.text('Model'));
+    await tester.pumpAndSettle();
+    final Switch fast = tester.widget<Switch>(find.byType(Switch));
+    expect(fast.value, isFalse);
+    expect(fast.onChanged, isNull);
+    expect(
+      find.text('Needs extra usage turned on for the Claude account'),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('Ultracode is a switch on the effort page that keeps the level', (
     WidgetTester tester,
   ) async {
@@ -233,10 +251,12 @@ class _OptionsBackendClient extends BackendClient {
   _OptionsBackendClient({
     this.updateSucceeds = true,
     this.supportsUltracode = false,
+    this.noFast,
   });
 
   final bool updateSucceeds;
   final bool supportsUltracode;
+  final String? noFast;
   bool updated = false;
   int optionsFetches = 0;
   int settingsFetches = 0;
@@ -257,7 +277,11 @@ class _OptionsBackendClient extends BackendClient {
           if (supportsUltracode) 'ultracode': true,
         },
         'model': <Object?>[
-          <String, Object?>{'id': 'gpt-new', 'label': 'GPT New'},
+          <String, Object?>{
+            'id': 'gpt-new',
+            'label': 'GPT New',
+            'noFast': noFast,
+          },
           <String, Object?>{'id': 'gpt-lite', 'label': 'GPT Lite'},
           <String, Object?>{
             'id': 'gpt-old',
