@@ -38,11 +38,14 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
   // the previous numbers at once. Each source is then refreshed on its own and
   // lands as soon as it answers: Codex's probe can take seconds, Claude's not.
   UsageReport? _report;
+  String? _scheduleSpace;
   List<QuotaSchedule> _schedules = const <QuotaSchedule>[];
   final Map<String, String> _errors = <String, String>{};
   final Set<String> _savingAgents = <String>{};
   bool _loading = false;
   late int _seenScheduleRevision;
+  late int _codexRevision;
+  ModalRoute<void>? _codexDialog;
   // Keeps the "resets in" countdowns current.
   Timer? _tick;
 
@@ -50,6 +53,7 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
   void initState() {
     super.initState();
     _seenScheduleRevision = widget.quotaController.quotaScheduleRevision;
+    _codexRevision = widget.quotaController.codexWorkspaceRevision;
     _report = widget.quotaController.lastUsageReport;
     widget.quotaController.addListener(_onControllerChanged);
     unawaited(_refresh());
@@ -66,6 +70,25 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
   }
 
   void _onControllerChanged() {
+    if (_codexRevision != widget.quotaController.codexWorkspaceRevision) {
+      _codexRevision = widget.quotaController.codexWorkspaceRevision;
+      // A schedule draft may belong to another workspace after a remote switch.
+      final ModalRoute<void>? dialog = _codexDialog;
+      if (dialog != null && dialog.isActive) {
+        dialog.navigator?.removeRoute(dialog);
+      }
+      setState(() {
+        _report = widget.quotaController.lastUsageReport;
+        _errors.remove('codex');
+        _schedules = _schedules
+            .where(
+              (QuotaSchedule item) =>
+                  item.sourceKey != 'codex' && item.agentKey != 'codex',
+            )
+            .toList(growable: false);
+      });
+      unawaited(_refreshSource('codex'));
+    }
     final int revision = widget.quotaController.quotaScheduleRevision;
     if (revision == _seenScheduleRevision) return;
     _seenScheduleRevision = revision;
@@ -76,11 +99,15 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
   }
 
   Future<void> _reloadSchedules() async {
+    final int revision = _seenScheduleRevision;
     try {
-      final List<QuotaSchedule> schedules =
+      final QuotaScheduleSnapshot snapshot =
           await widget.quotaController.quotaSchedules();
-      if (!mounted) return;
-      setState(() => _schedules = schedules);
+      if (!mounted || revision != _seenScheduleRevision) return;
+      setState(() {
+        _schedules = snapshot.schedules;
+        _scheduleSpace = snapshot.codexSpaceId;
+      });
     } catch (_) {
       // Keep the last snapshot; manual refresh or the next event recovers.
     }
@@ -100,13 +127,14 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
   }
 
   Future<void> _refreshSource(String source) async {
+    final int revision = _codexRevision;
     try {
       final UsageReport report =
           await widget.quotaController.usageReport(source: source);
-      if (!mounted) return;
+      if (!mounted || (source == 'codex' && revision != _codexRevision)) return;
       setState(() => _report = report);
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || (source == 'codex' && revision != _codexRevision)) return;
       setState(() => _errors[source] = err.toString());
       // With numbers already on screen the failure would otherwise be silent.
       if (_agent(source) != null) {
@@ -146,6 +174,12 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
       source == 'claude' || source == 'codex';
 
   Future<void> _openScheduleDialog(BuildContext context, String source) async {
+    final int revision = _codexRevision;
+    // The quota page is accessible from Home before chat has an SSE stream.
+    // Fence this draft against the space that supplied its schedules.
+    final String? draftSpace =
+        source == 'codex' ? (_scheduleSpace ?? '') : null;
+    bool changed() => source == 'codex' && revision != _codexRevision;
     final UsageAgent? agent = _agent(source);
     final String agentLabel = agent?.label ?? _usageSources[source]!;
     final UsageQuota? fiveHour = _fiveHourQuota(agent);
@@ -168,9 +202,13 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
     await showDialog<void>(
       context: context,
       builder: (BuildContext dialogContext) {
+        if (source == 'codex') {
+          _codexDialog = ModalRoute.of<void>(dialogContext);
+        }
         return StatefulBuilder(
           builder: (BuildContext dialogContext, StateSetter setDialogState) {
             Future<void> submit() async {
+              if (changed()) return;
               final String prompt = draftPrompt.trim();
               if (prompt.isEmpty) {
                 showSnack(strings.messageRequired);
@@ -182,15 +220,18 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
                 final CliAgent targetAgent = cliAgentByKey(source);
                 final String sessionId =
                     await widget.ensureActiveSessionId(targetAgent);
+                if (changed()) return;
                 final QuotaSchedule created =
                     await widget.quotaController.createQuotaSchedule(
                   sourceKey: source,
+                  codexSpaceId: draftSpace,
                   agentKey: targetAgent.key,
                   sessionId: sessionId,
                   prompt: prompt,
                   targetResetsAt: fiveHour?.resetsAt,
                   replaceExisting: true,
                 );
+                if (changed()) return;
                 if (mounted) {
                   setState(() {
                     _schedules = <QuotaSchedule>[
@@ -201,6 +242,7 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
                   });
                 }
                 await _reloadSchedules();
+                if (changed()) return;
                 if (dialogContext.mounted) Navigator.of(dialogContext).pop();
                 if (mounted) {
                   showSnack(strings.scheduleUpdated(agentLabel));
@@ -216,11 +258,12 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
             }
 
             Future<void> clear() async {
-              if (schedule == null) return;
+              if (schedule == null || changed()) return;
               setDialogState(() => saving = true);
               if (mounted) setState(() => _savingAgents.add(source));
               try {
                 await widget.quotaController.cancelQuotaSchedule(schedule.id);
+                if (changed()) return;
                 if (mounted) {
                   setState(() {
                     _schedules = _schedules
@@ -229,6 +272,7 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
                   });
                 }
                 await _reloadSchedules();
+                if (changed()) return;
                 if (dialogContext.mounted) Navigator.of(dialogContext).pop();
                 if (mounted) {
                   showSnack(strings.scheduleCleared(agentLabel));
@@ -324,6 +368,7 @@ class _QuotaUsageScreenState extends State<QuotaUsageScreen> {
         );
       },
     );
+    if (source == 'codex') _codexDialog = null;
   }
 
   @override

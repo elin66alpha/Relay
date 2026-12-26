@@ -510,6 +510,7 @@ async function runAgentTurn(options) {
           ...(interactive ? { onAsk } : {}),
         });
       } finally {
+        runState.running = false;
         runningScopes.delete(concurrencyKey);
         clearTimeout(deltaTimer);
         flushDelta();

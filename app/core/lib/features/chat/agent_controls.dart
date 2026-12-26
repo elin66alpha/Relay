@@ -12,7 +12,7 @@ import '../../core/models/agent_options.dart';
 
 const List<String> _groupOrder = <String>['model', 'effort', 'permission'];
 
-/// The on/off control listed first on a group's page, where the agent has it.
+/// The extra control listed first on a group's page, where the agent has it.
 const Map<String, String> _switchGroups = <String, String>{
   'model': 'fast',
   'effort': 'ultracode',
@@ -28,7 +28,12 @@ final Map<String, AgentOptionsCatalog> _catalogCache =
 
 /// Drop the cached catalogs. Call this when the app switches machines: another
 /// backend host can have different CLIs, and different versions of them.
-void clearAgentOptionsCache() => _catalogCache.clear();
+int _catalogGeneration = 0;
+
+void clearAgentOptionsCache() {
+  _catalogGeneration++;
+  _catalogCache.clear();
+}
 
 /// Agents whose CLI update is running. It outlives the drawer, which can close
 /// and reopen during an update that takes minutes.
@@ -163,6 +168,7 @@ class _AgentControlsButtonsState extends State<AgentControlsButtons> {
   }
 
   Future<void> _load() async {
+    final int generation = _catalogGeneration;
     final String agentKey = widget.agentKey;
     final String? sessionId = widget.sessionId;
     final AgentOptionsCatalog? cached = _catalogCache[agentKey];
@@ -182,6 +188,7 @@ class _AgentControlsButtonsState extends State<AgentControlsButtons> {
         pending,
       ]);
       if (!mounted ||
+          generation != _catalogGeneration ||
           agentKey != widget.agentKey ||
           sessionId != widget.sessionId) {
         return;
@@ -218,8 +225,9 @@ class _AgentControlsButtonsState extends State<AgentControlsButtons> {
   Future<void> _openGroup(String group) async {
     final AgentOptionsCatalog? catalog = _catalog;
     if (catalog == null) return;
+    final int generation = _catalogGeneration;
     final AgentSettings settings = await _resolvedSettings();
-    if (!mounted) return;
+    if (!mounted || generation != _catalogGeneration) return;
     final String? modelId =
         catalog.resolveSelection('model', settings['model']);
     final String current = catalog.resolveSelection(
@@ -233,6 +241,7 @@ class _AgentControlsButtonsState extends State<AgentControlsButtons> {
     final AgentSettings? result = await navigator.push<AgentSettings>(
       MaterialPageRoute<AgentSettings>(
         builder: (BuildContext ctx) => _AgentOptionPage(
+          generation: generation,
           backend: widget.backend,
           agentKey: widget.agentKey,
           sessionId: widget.sessionId,
@@ -240,7 +249,10 @@ class _AgentControlsButtonsState extends State<AgentControlsButtons> {
           catalog: catalog,
           current: current,
           modelId: modelId,
-          switchEnabled: settings.values[_switchGroups[group]] == 'on',
+          switchValue: settings.values[_switchGroups[group]] ?? 'off',
+          onSwitchSaved: (AgentSettings saved) {
+            if (mounted) _adoptSettings(saved);
+          },
         ),
       ),
     );
@@ -497,6 +509,7 @@ class ComposerActionButton extends StatelessWidget {
 /// with the new AgentSettings.
 class _AgentOptionPage extends StatefulWidget {
   const _AgentOptionPage({
+    required this.generation,
     required this.backend,
     required this.agentKey,
     required this.sessionId,
@@ -504,20 +517,23 @@ class _AgentOptionPage extends StatefulWidget {
     required this.catalog,
     required this.current,
     required this.modelId,
-    required this.switchEnabled,
+    required this.switchValue,
+    required this.onSwitchSaved,
     this.modelGroup,
   });
 
   final BackendClient backend;
   final String agentKey;
   final String? sessionId;
+  final int generation;
   final String group;
   final AgentOptionsCatalog catalog;
   final String current;
   final String? modelId;
 
-  /// Whether this page's switch ([_switchGroups]) is on.
-  final bool switchEnabled;
+  /// Codex may offer several speeds alongside the model list.
+  final String switchValue;
+  final ValueChanged<AgentSettings> onSwitchSaved;
 
   /// The model group this page lists; null is the first page, which lists
   /// ungrouped models and links to each group at the bottom.
@@ -533,7 +549,7 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
   String? _modelId;
   bool _saving = false;
   bool _savingSwitch = false;
-  late bool _switchEnabled;
+  late String _switchValue;
 
   bool get _isModel => widget.group == 'model';
   bool get _isFirstModelPage => _isModel && widget.modelGroup == null;
@@ -542,7 +558,7 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
   void initState() {
     super.initState();
     _catalog = widget.catalog;
-    _switchEnabled = widget.switchEnabled;
+    _switchValue = widget.switchValue;
     _modelId = _catalog.resolveSelection('model', widget.modelId);
     _current = _catalog.resolveSelection(
           widget.group,
@@ -552,8 +568,16 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
         '';
   }
 
+  // This route outlives the composer after a remote workspace switch.
+  bool _stillCurrent() {
+    if (widget.generation == _catalogGeneration) return true;
+    Navigator.of(context).pop();
+    return false;
+  }
+
   Future<void> _select(String id) async {
-    if (_saving) return;
+    if (!_stillCurrent()) return;
+    if (_saving || _savingSwitch) return;
     setState(() {
       _saving = true;
       _current = id;
@@ -576,18 +600,20 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
     }
   }
 
-  Future<void> _toggleSwitch(String group, bool enabled) async {
+  Future<void> _saveSwitch(String group, String value) async {
+    if (!_stillCurrent()) return;
     if (_savingSwitch || _saving) return;
     setState(() => _savingSwitch = true);
     try {
-      await widget.backend.updateAgentSetting(
+      final AgentSettings saved = await widget.backend.updateAgentSetting(
         widget.agentKey,
         group,
-        enabled ? 'on' : 'off',
+        value,
         sessionId: widget.sessionId,
       );
+      widget.onSwitchSaved(saved);
       if (!mounted) return;
-      setState(() => _switchEnabled = enabled);
+      setState(() => _switchValue = saved[group] ?? 'off');
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -599,9 +625,11 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
   }
 
   Future<void> _openModelGroup(String modelGroup) async {
+    if (!_stillCurrent()) return;
     final AgentSettings? result = await Navigator.of(context).push(
       MaterialPageRoute<AgentSettings>(
         builder: (BuildContext ctx) => _AgentOptionPage(
+          generation: widget.generation,
           backend: widget.backend,
           agentKey: widget.agentKey,
           sessionId: widget.sessionId,
@@ -609,7 +637,8 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
           catalog: _catalog,
           current: _current,
           modelId: _modelId,
-          switchEnabled: _switchEnabled,
+          switchValue: _switchValue,
+          onSwitchSaved: widget.onSwitchSaved,
           modelGroup: modelGroup,
         ),
       ),
@@ -659,7 +688,51 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
           ? null
           : Text(l10n.agentModelsCurrent(selected.label)),
       trailing: const Icon(Icons.chevron_right_rounded),
-      onTap: _saving ? null : () => _openModelGroup(group),
+      onTap: _saving || _savingSwitch ? null : () => _openModelGroup(group),
+    );
+  }
+
+  Widget _speedPicker(AppStrings l10n, List<AgentOption> speeds) {
+    final String selected = speeds.any((option) => option.id == _switchValue)
+        ? _switchValue
+        : speeds.first.id;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(l10n.agentSpeed, style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 4),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 400),
+            child: SegmentedButton<String>(
+              expandedInsets: EdgeInsets.zero,
+              style: SegmentedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+              ),
+              showSelectedIcon: false,
+              segments: <ButtonSegment<String>>[
+                for (final AgentOption speed in speeds)
+                  ButtonSegment<String>(
+                    value: speed.id,
+                    label: Text(l10n.agentSpeedLabel(speed.id, speed.label)),
+                  ),
+              ],
+              selected: <String>{selected},
+              onSelectionChanged: _savingSwitch || _saving || speeds.length == 1
+                  ? null
+                  : (Set<String> ids) => _saveSwitch('fast', ids.single),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            speeds.length == 1
+                ? l10n.agentNoFast('model')
+                : l10n.agentFastModeHint,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ),
     );
   }
 
@@ -700,6 +773,10 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
           itemBuilder: (BuildContext ctx, int index) {
             if (switchGroup != null && index == 0) {
               final bool isFast = switchGroup == 'fast';
+              final List<AgentOption>? speeds = _catalog.speedByModel[_modelId];
+              if (isFast && speeds != null && speeds.isNotEmpty) {
+                return _speedPicker(l10n, speeds);
+              }
               final String? noFast = isFast
                   ? all
                       .where((AgentOption option) => option.id == _modelId)
@@ -721,10 +798,11 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
                           ? l10n.agentFastModeHint
                           : l10n.agentUltracodeHint,
                 ),
-                value: _switchEnabled && noFast == null,
+                value: _switchValue == 'on' && noFast == null,
                 onChanged: _savingSwitch || _saving || noFast != null
                     ? null
-                    : (bool enabled) => _toggleSwitch(switchGroup, enabled),
+                    : (bool enabled) =>
+                        _saveSwitch(switchGroup, enabled ? 'on' : 'off'),
               );
             }
             final int optionIndex = index - (switchGroup == null ? 0 : 1);
@@ -735,7 +813,7 @@ class _AgentOptionPageState extends State<_AgentOptionPage> {
                 horizontal: 20,
                 vertical: 4,
               ),
-              onTap: _saving ? null : () => _select(option.id),
+              onTap: _saving || _savingSwitch ? null : () => _select(option.id),
               leading: Icon(
                 selected
                     ? Icons.radio_button_checked_rounded

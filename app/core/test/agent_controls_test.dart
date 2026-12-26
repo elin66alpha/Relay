@@ -179,7 +179,63 @@ void main() {
     expect(backend.lastSessionId, 'b');
   });
 
-  testWidgets('fast switch updates the Codex fast setting', (
+  testWidgets('an open Codex page cannot save to a newly selected workspace', (
+    WidgetTester tester,
+  ) async {
+    final _OptionsBackendClient backend = _OptionsBackendClient(speeds: true);
+    await pumpControls(tester, backend);
+    await tester.tap(find.text('Model'));
+    await tester.pumpAndSettle();
+    clearAgentOptionsCache();
+    await tester.tap(find.text('Ultrafast'));
+    await tester.pumpAndSettle();
+    expect(backend.lastUpdatedGroup, isNull);
+    expect(find.text('Ultrafast'), findsNothing);
+  });
+
+  testWidgets('Codex speeds follow the model and save to the active session', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final _OptionsBackendClient backend = _OptionsBackendClient(speeds: true)
+      ..fast = true;
+    await pumpControls(tester, backend, sessionId: 'second');
+    await tester.tap(find.text('Model'));
+    await tester.pumpAndSettle();
+    Set<String> selected() => tester
+        .widget<SegmentedButton<String>>(find.byType(SegmentedButton<String>))
+        .selected;
+    expect(selected(), {'on'});
+    expect(find.byType(Switch), findsNothing);
+    await tester.tap(find.text('Ultrafast'));
+    await tester.pumpAndSettle();
+    expect(backend.lastUpdatedGroup, 'fast');
+    expect(backend.lastUpdatedOption, 'ultrafast');
+    expect(backend.lastSessionId, 'second');
+    expect(selected(), {'ultrafast'});
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Model'));
+    await tester.pumpAndSettle();
+    expect(selected(), {'ultrafast'});
+    await tester.tap(find.text('Standard'));
+    await tester.pumpAndSettle();
+    expect(backend.lastUpdatedOption, 'off');
+    await tester.tap(find.text('GPT Lite'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Model'));
+    await tester.pumpAndSettle();
+    expect(find.text('Ultrafast'), findsNothing);
+    expect(find.text('Fast'), findsNothing);
+    expect(find.text('Standard'), findsOneWidget);
+    expect(find.text('This model has no Fast mode'), findsOneWidget);
+  });
+
+  testWidgets('fast switch updates the Codex fast setting on an old backend', (
     WidgetTester tester,
   ) async {
     final _OptionsBackendClient backend = _OptionsBackendClient();
@@ -251,11 +307,13 @@ class _OptionsBackendClient extends BackendClient {
   _OptionsBackendClient({
     this.updateSucceeds = true,
     this.supportsUltracode = false,
+    this.speeds = false,
     this.noFast,
   });
 
   final bool updateSucceeds;
   final bool supportsUltracode;
+  final bool speeds;
   final String? noFast;
   bool updated = false;
   int optionsFetches = 0;
@@ -289,6 +347,17 @@ class _OptionsBackendClient extends BackendClient {
             'group': 'legacy',
           },
         ],
+        if (speeds)
+          'speedByModel': <String, Object?>{
+            'gpt-new': <Object?>[
+              <String, String>{'id': 'off', 'label': 'Standard'},
+              <String, String>{'id': 'on', 'label': 'Fast'},
+              <String, String>{'id': 'ultrafast', 'label': 'Ultrafast'},
+            ],
+            'gpt-lite': <Object?>[
+              <String, String>{'id': 'off', 'label': 'Standard'},
+            ],
+          },
         'effort': <Object?>[
           <String, Object?>{'id': 'medium', 'label': 'Medium'},
         ],

@@ -51,12 +51,15 @@ class _QuotaStripState extends State<QuotaStrip> {
   // Until the first report arrives a spinner holds the strip's place, so the
   // line above the composer does not pop in late.
   bool _loading = false;
+  late int _codexRevision;
   // Re-renders the countdowns, and refetches once a shown window has reset.
   Timer? _tick;
 
   @override
   void initState() {
     super.initState();
+    _codexRevision = widget.quotaController.codexWorkspaceRevision;
+    widget.quotaController.addListener(_onControllerChanged);
     unawaited(_refresh());
     _tick = Timer.periodic(_minInterval, (_) {
       if (!mounted || !_fetchesQuotaForStrip(widget.agentKey)) return;
@@ -68,7 +71,14 @@ class _QuotaStripState extends State<QuotaStrip> {
   @override
   void didUpdateWidget(QuotaStrip oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.agentKey != widget.agentKey ||
+    if (oldWidget.quotaController != widget.quotaController) {
+      oldWidget.quotaController.removeListener(_onControllerChanged);
+      _codexRevision = widget.quotaController.codexWorkspaceRevision;
+      widget.quotaController.addListener(_onControllerChanged);
+      _fetchedAt.clear();
+    }
+    if (oldWidget.quotaController != widget.quotaController ||
+        oldWidget.agentKey != widget.agentKey ||
         (oldWidget.busy && !widget.busy)) {
       unawaited(_refresh());
     }
@@ -76,8 +86,19 @@ class _QuotaStripState extends State<QuotaStrip> {
 
   @override
   void dispose() {
+    widget.quotaController.removeListener(_onControllerChanged);
     _tick?.cancel();
     super.dispose();
+  }
+
+  void _onControllerChanged() {
+    if (_codexRevision == widget.quotaController.codexWorkspaceRevision) return;
+    _codexRevision = widget.quotaController.codexWorkspaceRevision;
+    _fetchedAt.remove('codex');
+    if (widget.agentKey == 'codex') {
+      unawaited(_refresh());
+      setState(() {});
+    }
   }
 
   UsageAgent? get _usage {
@@ -100,6 +121,7 @@ class _QuotaStripState extends State<QuotaStrip> {
 
   Future<void> _refresh() async {
     final String source = widget.agentKey;
+    final int revision = _codexRevision;
     if (!_fetchesQuotaForStrip(source)) return;
     final DateTime now = DateTime.now();
     final DateTime? last = _fetchedAt[source];
@@ -111,6 +133,7 @@ class _QuotaStripState extends State<QuotaStrip> {
     } catch (_) {
       // The strip keeps the last numbers; the quota screen reports errors.
     }
+    if (source == 'codex' && revision != _codexRevision) return;
     _loading = false;
     if (mounted) setState(() {});
   }
@@ -161,7 +184,10 @@ class _QuotaStripState extends State<QuotaStrip> {
           spacing: 18,
           runSpacing: 4,
           children: <Widget>[
-            for (final UsageQuota quota in usage.quotas)
+            // The full page lists all model-specific Codex limits.
+            for (final UsageQuota quota in widget.agentKey == 'codex'
+                ? usage.quotas.take(2)
+                : usage.quotas)
               _QuotaMeter(quota: quota),
           ],
         ),
@@ -204,7 +230,14 @@ class _QuotaMeter extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        Text(label, style: labelStyle),
+        Flexible(
+          child: Text(
+            label,
+            style: labelStyle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
         const SizedBox(width: 6),
         SizedBox(
           width: 36,

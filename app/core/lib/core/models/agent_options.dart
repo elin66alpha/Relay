@@ -60,8 +60,8 @@ List<AgentCommand> matchCommands(List<AgentCommand> commands, String typed) {
   ];
 }
 
-/// The selectable control groups. Fast mode and Ultracode are advertised through
-/// [supports] and rendered as switches; the three list-based groups are parsed below.
+/// The selectable control groups. Older backends advertise Fast mode as a
+/// switch. Codex can also list explicit speed choices for each model.
 class AgentOptionsCatalog {
   const AgentOptionsCatalog({
     required this.agent,
@@ -69,6 +69,7 @@ class AgentOptionsCatalog {
     required this.model,
     required this.effort,
     required this.effortByModel,
+    this.speedByModel = const <String, List<AgentOption>>{},
     required this.permission,
     required this.defaults,
     required this.defaultEffortByModel,
@@ -86,6 +87,9 @@ class AgentOptionsCatalog {
   /// that list replaces the agent-wide [effort] fallback, including when the
   /// model explicitly supports no effort choices.
   final Map<String, List<AgentOption>> effortByModel;
+
+  /// Codex keeps the legacy fast setting ids off/on for Standard/Fast.
+  final Map<String, List<AgentOption>> speedByModel;
 
   final List<AgentOption> permission;
 
@@ -193,6 +197,7 @@ class AgentOptionsCatalog {
       model: _parseList(json['model']),
       effort: _parseList(json['effort']),
       effortByModel: _parseOptionMap(json['effortByModel']),
+      speedByModel: _parseOptionMap(json['speedByModel']),
       permission: _parseList(json['permission']),
       defaults: defaults,
       defaultEffortByModel: _parseStringMap(json['defaultEffortByModel']),

@@ -48,6 +48,92 @@ class BotChatController extends ChangeNotifier {
   );
   final QuotaController quotaController;
   String? _activeWorkdir;
+  CodexSpaces _codexSpaces = const CodexSpaces();
+  CodexSpaces get codexSpaces => _codexSpaces;
+  String? get codexSpaceId => _codexSpaces.activeId;
+  bool _switchingSpace = false;
+  bool get switchingSpace => _switchingSpace;
+  int _spaceRequest = 0;
+  int _spaceRevision = 0;
+
+  Future<void> refreshCodexSpaces() async {
+    final MachineCredential? current = _machine;
+    if (current == null || _switchingSpace || isDemoMachine(current)) return;
+    final int request = ++_spaceRequest;
+    try {
+      final CodexSpaces result = await backend.codexSpaces();
+      if (request != _spaceRequest || _machine?.id != current.id) return;
+      await _applyCodexSpaces(result);
+    } catch (_) {
+      // Earlier backends and other authentication methods have no picker.
+    }
+  }
+
+  Future<void> switchCodexSpace(String fromId, String id) async {
+    final String? machineId = _machine?.id;
+    if (machineId == null ||
+        _switchingSpace ||
+        fromId != codexSpaceId ||
+        fromId == id) {
+      return;
+    }
+    final int request = ++_spaceRequest;
+    _switchingSpace = true;
+    notifyListeners();
+    try {
+      final CodexSpaces result = await backend.switchCodexSpace(fromId, id);
+      if (_machine?.id == machineId && request == _spaceRequest) {
+        await _applyCodexSpaces(result);
+      }
+    } finally {
+      if (request == _spaceRequest) {
+        _switchingSpace = false;
+        notifyListeners();
+        // An overlapping switch on another device may have arrived while
+        // reloading Main. Reconcile after releasing the local guard.
+        unawaited(refreshCodexSpaces());
+      }
+    }
+  }
+
+  Future<void> _applyCodexSpaces(
+    CodexSpaces next, {
+    bool switched = false,
+  }) async {
+    final MachineCredential? machine = _machine;
+    if (machine == null) return;
+    final bool changed =
+        switched || (codexSpaceId != null && codexSpaceId != next.activeId);
+    _codexSpaces = next;
+    backend.rememberCodexSpace(machine.id, next.activeId);
+    if (!changed) {
+      notifyListeners();
+      return;
+    }
+    _spaceRevision++;
+    if (_agent.key == 'codex') {
+      _foregroundTurn?.detached = true;
+      _foregroundTurn?.streamHandle.close();
+      _pendingQueue.clear();
+    }
+    _pendingDrafts.clearAgent('codex');
+    clearAgentOptionsCache();
+    quotaController.codexWorkspaceChanged();
+    _sessionsByAgent.remove('codex');
+    _activeSessionByAgent.remove('codex');
+    // An old queued message must never auto-send from the new space's Main.
+    for (final BackgroundTurn turn in _backgroundTurns.list()) {
+      if (turn.agentKey == 'codex') {
+        _backgroundTurns.take('codex', turn.sessionId)?.closeStream?.call();
+      }
+    }
+    unawaited(refreshAlwaysOnSessions(machineId: machine.id));
+    if (_agent.key == 'codex') {
+      await _reloadConversation();
+    } else {
+      unawaited(_refreshSessionsFor('codex').catchError((_) => null));
+    }
+  }
 
   CliAgent _agent = defaultCliAgents.first;
   MachineCredential? _machine;
@@ -241,6 +327,7 @@ class BotChatController extends ChangeNotifier {
   Future<AgentSessionList?> _refreshSessionsFor(String agentKey) async {
     final MachineCredential? machine = _machine;
     if (machine == null) return null;
+    final int revision = _spaceRevision;
     _loadingSessions.add(agentKey);
     notifyListeners();
     try {
@@ -248,6 +335,7 @@ class BotChatController extends ChangeNotifier {
         agentKey,
       );
       if (_machine?.id != machine.id) return null;
+      if (agentKey == 'codex' && revision != _spaceRevision) return null;
       _sessionsByAgent[agentKey] = result.sessions;
       _activeSessionByAgent[agentKey] = result.activeSession.id;
       return result;
@@ -296,6 +384,7 @@ class BotChatController extends ChangeNotifier {
     _sessionsByAgent[agent.key] = result.sessions;
     _activeSessionByAgent[agent.key] = result.activeSession.id;
     _agent = agent;
+    if (agent.key == 'codex') unawaited(refreshCodexSpaces());
     await _reloadConversation();
     unawaited(refreshAlwaysOnSessions());
   }
@@ -317,6 +406,7 @@ class BotChatController extends ChangeNotifier {
     _sessionsByAgent[agent.key] = result.sessions;
     _activeSessionByAgent[agent.key] = result.activeSession.id;
     _agent = agent;
+    if (agent.key == 'codex') unawaited(refreshCodexSpaces());
     await _reloadConversation(reattachTurn: reattachTurn);
     unawaited(refreshAlwaysOnSessions());
   }
@@ -502,6 +592,9 @@ class BotChatController extends ChangeNotifier {
     _agent = agent;
     _machine = machine;
     if (machineChanged) {
+      _spaceRequest++;
+      _switchingSpace = false;
+      _codexSpaces = const CodexSpaces();
       _clearSessionLists();
       _clearBackgroundTurns();
       _pendingDrafts.clear();
@@ -510,6 +603,7 @@ class BotChatController extends ChangeNotifier {
       quotaController.clearUsageReport();
       unawaited(refreshWorkdir());
     }
+    if (agent.key == 'codex' && !sameContext) unawaited(refreshCodexSpaces());
     unawaited(refreshAlwaysOnSessions(machineId: machine.id));
     if (sameContext && activeSessionId != null) {
       notifyListeners();
@@ -529,6 +623,9 @@ class BotChatController extends ChangeNotifier {
     // A running turn keeps going on the backend; coming back reloads it.
     _detachVisibleTurnForContextSwitch();
     _machine = null;
+    _spaceRequest++;
+    _switchingSpace = false;
+    _codexSpaces = const CodexSpaces();
     _contextWindow = null;
     _tasks = const <AgentTask>[];
     _messages.clear();
@@ -699,18 +796,33 @@ class BotChatController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Whether a queued follow-up can join the running turn. Only Claude takes a
-  /// message midway, and a waiting question takes an answer instead.
-  bool get canSteer =>
-      _agent.key == 'claude' && !isAsking && (isThinking || _remoteActive);
+  /// Only a foreground Codex chat has a target for turn/steer. Compaction
+  /// has no streaming bubble, and automatic replies run on a separate turn.
+  bool get canSteer {
+    if (_isCancelling || isAsking || !(isThinking || _remoteActive)) {
+      return false;
+    }
+    if (_agent.key == 'claude') return true;
+    if (_agent.key != 'codex') return false;
+    final String? id = _activeRequestId ?? _lastStreamingRequestId();
+    return id != null &&
+        !id.startsWith('codex.background.') &&
+        !id.startsWith('quota.') &&
+        _assistantIndexForRequest(id) != -1;
+  }
 
   /// Moves a queued follow-up into the running turn, where the reply quotes it.
-  /// It stays queued when that fails, for instance because the turn is ending.
+  /// On failure Claude keeps it queued. Codex corrections target this turn
+  /// only, so the screen restores the draft for review instead of retrying.
   Future<void> steerQueued(ChatMessage message) async {
+    if (!canSteer) return;
     final String? requestId = _activeRequestId ?? _lastStreamingRequestId();
     final String? sessionId = activeSessionId;
     if (requestId == null || sessionId == null || !isQueued(message)) return;
     final String agentKey = _agent.key;
+    final String? machineId = _machine?.id;
+    final String? workdir = _activeWorkdir;
+    final int spaceRevision = _spaceRevision;
     // Off the queue first, so the end of the turn cannot send it a second time.
     final int place = _pendingQueue.indexOf(message.id);
     _pendingQueue.removeAt(place);
@@ -720,6 +832,18 @@ class BotChatController extends ChangeNotifier {
       _messages.removeWhere((ChatMessage m) => m.id == message.id);
       notifyListeners();
     } catch (_) {
+      if (agentKey == 'codex') {
+        if (_agent.key != agentKey ||
+            activeSessionId != sessionId ||
+            _machine?.id != machineId ||
+            _activeWorkdir != workdir ||
+            _spaceRevision != spaceRevision) {
+          return;
+        }
+        _messages.removeWhere((ChatMessage m) => m.id == message.id);
+        notifyListeners();
+        rethrow;
+      }
       if (_agent.key != agentKey || activeSessionId != sessionId) {
         _pendingDrafts.stash(agentKey, sessionId, <String>[
           message.content,
@@ -940,12 +1064,15 @@ class BotChatController extends ChangeNotifier {
     afterReset?.call();
     try {
       final String sessionId = await ensureActiveSessionId(agent);
+      if (loadSeq != _historyLoadSeq) return;
       final ChatHistory? history = await _fetchHistoryIfCurrent(
         agent,
         machine,
         sessionId,
       );
-      if (history == null || (skipIfMessagesExist && _messages.isNotEmpty)) {
+      if (loadSeq != _historyLoadSeq ||
+          history == null ||
+          (skipIfMessagesExist && _messages.isNotEmpty)) {
         return;
       }
       _applyHistorySnapshot(history);
@@ -999,6 +1126,7 @@ class BotChatController extends ChangeNotifier {
   }
 
   Future<void> disposeController() async {
+    _spaceRequest++;
     _historyPollTimer?.cancel();
     _backgroundTurnCheckTimer?.cancel();
     _remoteSettleTimer?.cancel();
@@ -1039,12 +1167,14 @@ class BotChatController extends ChangeNotifier {
     String sessionId, {
     int? tail,
   }) async {
+    final int revision = _spaceRevision;
     final ChatHistory history = await _backendClient.fetchHistory(
       agent.key,
       sessionId: sessionId,
       tail: tail,
     );
-    if (_agent.key != agent.key ||
+    if ((agent.key == 'codex' && revision != _spaceRevision) ||
+        _agent.key != agent.key ||
         _machine?.id != machine.id ||
         activeSessionId != sessionId) {
       return null;
@@ -2076,6 +2206,24 @@ class BotChatController extends ChangeNotifier {
   // work directory. Drives quota alerts and cross-device mirroring: a turn
   // started on another device in the same path is mirrored here from history.
   void _handleScopeEvent(BackendEvent event) {
+    if (event.type == 'codex_workspace_changed' || event.type == 'ready') {
+      final Object? active =
+          event.data[event.type == 'ready' ? 'codexSpaceId' : 'activeId'];
+      if (active is String &&
+          active != codexSpaceId &&
+          !_switchingSpace &&
+          _machine != null) {
+        ++_spaceRequest;
+        unawaited(
+          _applyCodexSpaces(
+            CodexSpaces(activeId: active, spaces: _codexSpaces.spaces),
+            switched: event.type == 'codex_workspace_changed',
+          ),
+        );
+        if (_agent.key == 'codex') unawaited(refreshCodexSpaces());
+      }
+      return;
+    }
     if (event.type == 'quota_reset') {
       final String message = _strings.isZh
           ? event.data['messageZh'] as String? ??

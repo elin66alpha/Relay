@@ -12,6 +12,98 @@ import 'package:relay_core/features/quota/quota_usage_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets(
+      'a Codex workspace switch ignores old replies and skips the strip throttle',
+      (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final _CountingUsageBackendClient backend = _CountingUsageBackendClient();
+    final QuotaController controller = QuotaController(backendClient: backend);
+    addTearDown(controller.dispose);
+    addTearDown(backend.close);
+    await tester.pumpWidget(
+      AppScope(
+        controller: AppSettingsController(),
+        child: MaterialApp(
+          home: Scaffold(
+            body: QuotaStrip(
+              quotaController: controller,
+              agentKey: 'codex',
+              busy: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    final Completer<UsageReport> old = backend.pending.remove('codex')!;
+    controller.codexWorkspaceChanged();
+    backend.answer('codex');
+    await tester.pump();
+    expect(find.text('58%'), findsOneWidget);
+    old.complete(
+      UsageReport.fromJson(<String, Object?>{
+        'agents': <Object?>[
+          <String, Object?>{
+            'key': 'codex',
+            'available': true,
+            'quotas': <Object?>[
+              <String, Object?>{'key': 'five_hour', 'remainingPercent': 1},
+            ],
+          },
+        ],
+      }),
+    );
+    await tester.pump();
+    expect(find.text('58%'), findsOneWidget);
+    backend.pending.clear();
+    controller.codexWorkspaceChanged();
+    await tester.pump();
+    expect(backend.requests, <String?>['codex', 'codex', 'codex']);
+    expect(find.text('58%'), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    backend.answer('codex');
+    await tester.pump();
+  });
+
+  testWidgets(
+      'switching workspace refreshes Codex only and closes a previous schedule draft',
+      (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final _ScheduleUsageBackendClient backend = _ScheduleUsageBackendClient();
+    final QuotaController controller = QuotaController(backendClient: backend);
+    addTearDown(controller.dispose);
+    addTearDown(backend.close);
+    await tester.pumpWidget(
+      AppScope(
+        controller: AppSettingsController(),
+        child: MaterialApp(
+          home: QuotaUsageScreen(
+            quotaController: controller,
+            ensureActiveSessionId: (_) async => 'default',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Scheduled messages').last);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), 'Workspace A');
+    controller.codexWorkspaceChanged();
+    expect(
+      controller.lastUsageReport?.agents.map((UsageAgent agent) => agent.key),
+      <String>['claude', 'cursor', 'agy'],
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(backend.createdCalls, 0);
+    expect(backend.usageCalls, 5);
+    expect(backend.scheduleFetches, 2);
+    expect(find.text('58% remaining'), findsNWidgets(4));
+  });
+
   testWidgets('shows each quota source as soon as it answers', (
     WidgetTester tester,
   ) async {
@@ -533,9 +625,12 @@ class _ScheduleUsageBackendClient extends BackendClient {
   }
 
   @override
-  Future<List<QuotaSchedule>> quotaSchedules() async {
+  Future<QuotaScheduleSnapshot> quotaSchedules() async {
     scheduleFetches += 1;
-    return List<QuotaSchedule>.unmodifiable(schedules);
+    return (
+      schedules: List<QuotaSchedule>.unmodifiable(schedules),
+      codexSpaceId: 'original'
+    );
   }
 
   @override
@@ -544,11 +639,13 @@ class _ScheduleUsageBackendClient extends BackendClient {
     required String agentKey,
     required String sessionId,
     required String prompt,
+    String? codexSpaceId,
     String? targetResetsAt,
     bool replaceExisting = false,
   }) async {
     createdCalls += 1;
     lastCreateArgs = <String, Object?>{
+      if (codexSpaceId != null) 'codexSpaceId': codexSpaceId,
       'sourceKey': sourceKey,
       'agentKey': agentKey,
       'sessionId': sessionId,
@@ -611,7 +708,8 @@ class _UsageBackendClient extends BackendClient {
   }
 
   @override
-  Future<List<QuotaSchedule>> quotaSchedules() async => const <QuotaSchedule>[];
+  Future<QuotaScheduleSnapshot> quotaSchedules() async =>
+      (schedules: const <QuotaSchedule>[], codexSpaceId: null);
 
   void answer(String source) {
     pending[source]!.complete(

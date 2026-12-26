@@ -331,6 +331,32 @@ test('an unknown agent is refused before using a pool', async () => {
   }), /Unknown agent: missing/);
 });
 
+test('a Codex correction is quoted once between streamed segments', async () => {
+  pools.codex.send = async (call) => {
+    call.onMessage({ type: 'delta', itemId: 'a', text: 'First' });
+    pools.codex.steer = async (key, text) => {
+      assert.equal(key, call.key);
+      call.onMessage({ type: 'note', text });
+      return true;
+    };
+    assert.equal(await agents.steerAgent('codex', call.key, 'one\ntwo'), true);
+    call.onMessage({ type: 'item', item: { type: 'agentMessage', id: 'a', text: 'First' } });
+    call.onMessage({ type: 'delta', itemId: 'b', text: 'Second' });
+    return { result: { stopReason: 'completed' }, sessionId: 'codex-steer', stderr: '' };
+  };
+  const events = [];
+  await runAgent('codex', 'hello', (event) => events.push(event), {
+    workdir: '/tmp/w', sessionKey: 'codex-steer', settings: {},
+  });
+  assert.deepEqual(events.filter((event) => event.type !== 'progress'), [
+    { type: 'delta', text: 'First' },
+    { type: 'segment' },
+    { type: 'delta', text: '> one\n> two' },
+    { type: 'segment' },
+    { type: 'delta', text: 'Second' },
+  ]);
+});
+
 test('Codex completed messages fill missing deltas without repeating streamed text', async () => {
   pools.codex.send = async (call) => {
     call.onMessage({ type: 'delta', itemId: 'first', text: 'Hello' });

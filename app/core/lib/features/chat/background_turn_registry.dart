@@ -88,6 +88,12 @@ class PendingDraftStore {
     return List<String>.unmodifiable(drafts);
   }
 
+  void clearAgent(String agentKey) {
+    _draftsBySession.removeWhere(
+      (key, _) => key.startsWith('$agentKey$_sessionKeySeparator'),
+    );
+  }
+
   void clear() {
     _draftsBySession.clear();
   }

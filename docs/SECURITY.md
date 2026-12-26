@@ -99,11 +99,19 @@ Relay never logs a CLI agent in. Every agent's credential is created on the
 backend host with that CLI's own login flow or provider configuration.
 `server/lib/agent-status.js` reads authentication state only; Relay reports no
 login deadline, because every supported CLI refreshes its own short-lived
-tokens. `server/lib/usage.js` additionally reads the Claude Code, Codex, and
-Cursor tokens for quota queries and can refresh an expired Claude Code or Codex
-access token in the CLI's credential file. Token values may therefore be sent to the
-provider's OAuth and API endpoints, but neither Relay's API nor the app ever
-receives them.
+tokens. `server/lib/usage.js` reads Claude Code and Cursor tokens for quota
+queries and can refresh an expired Claude Code access token. It asks the shared
+Codex app-server for the active workspace's limits. Only the Codex keepalive
+and the fallback for older CLIs read Codex's file login. Codex itself handles
+credential refresh and writes. Tokens may reach the provider's OAuth and API
+endpoints. Relay never returns them or the account ID to a device.
+
+Codex workspace switching is limited to the current ChatGPT login and disables
+browser sign-in. Relay presents numbered labels. The private
+`server/codex-workspaces.json` file associates fingerprints with random Relay
+ids. Every authorized device can change the host's active space while Codex is
+idle. Separate solo histories prevent accidental continuation across spaces.
+Devices still share the host's project files, terminal and Swarm history.
 
 Quota reads run no model, but the keepalives are not passive. When a
 five-hour window is idle, the enabled-by-default Claude keepalive sends a

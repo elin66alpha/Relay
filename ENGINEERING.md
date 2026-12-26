@@ -53,6 +53,7 @@ script is under `scripts/` except the Node tools in `server/scripts/`.
 | server/lib/agents.js | process-runner boundary | runAgent(agent, prompt, onEvent, {workdir, settings, sessionKey, onAsk}); onEvent receives progress, delta, segment, `context` ({used, size}) and `permission` (a plan was approved on this tier) events; steerAgent, agentTasks, stopAgentTask, agentCommands (Claude Code only); purgeSession | session pools, agent-options, model-discovery, cli-paths, json-store, workdir |
 | server/lib/claude-session-pool.js | Claude Agent SDK sessions per scope | pool send/steer/tasks/stopTask/inspect/forget/shutdown; send resolves {result, sessionId, stderr, context} | Agent SDK, session-slots, bounded-integer |
 | server/lib/stdio-agent-pool.js (+acp-, codex-session-pool.js) | shared JSON-RPC stdio pool + drivers. The ACP driver authenticates after initialize only when the caller passes authMethod, sends clientMeta, applies ordered config options, and lists models (listModels) when the caller passes those options; a command may add env | pool API, driver | child_process, session-slots, bounded-integer |
+| server/lib/codex-workspaces.js | active ChatGPT login, opaque workspace keys, host-wide switch lock, model cache refresh | list, select, verifyTurn, refreshCatalog, namespace, agentKey | codex-session-pool, json-store |
 | server/lib/session-slots.js | shared session cap, LRU eviction and idle timers; pool-supplied background-work and always-on policies (always-on keys are exempt from idle close, LRU eviction, and `maxLive`) | createSessionSlots; acquireSlot(key)/releaseSlot, pumpWaiters, clearIdleTimer/scheduleIdleClose, waiting | pool close callback |
 | server/lib/always-on-sessions.js | in-memory registry of up to 3 always-on solo-chat sessions per backend, keyed by conversation scope key; cleared on restart | MAX_ALWAYS_ON, createAlwaysOnSessions, alwaysOnSessions (has, add, remove, list) | none |
 | server/lib/sse.js | shared SSE negotiation, event writes and stream close | wantsStream, writeStreamEvent, endStream | none |
@@ -183,6 +184,9 @@ architecture change (see Changes).
       per turn (`codexSessionOptions`), and the sandbox is what the runner
       passes as `fixedKey` so a change reopens the thread — still resuming the
       same conversation, without respawning the process.
+      A solo user turn can accept `turn/steer` with its expected turn id.
+      Buffer notifications during acceptance so the quoted correction precedes
+      its effect. Never retry an uncertain delivery or steer an automatic turn.
       Relay enables `multi_agent_v2` and `wake_on_agent_messages` only in its
       app-server process, so child-agent mail can wake an idle root thread
       (verified with Codex 0.169.0; wake is an upstream experimental feature).
@@ -287,7 +291,9 @@ architecture change (see Changes).
   A Claude model whose Fast mode cannot work carries `noFast` with the reason,
   and the app shows the switch off and disabled.
   Claude receives a `fastMode` settings override; Codex receives an explicit
-  `serviceTier` of `fast` or `default` on every turn; Cursor receives `fast`
+  `serviceTier` of `default`, `priority` (legacy `fast`) or `ultrafast` on every
+  turn. The app uses the selected model's speed choices from `model/list`
+  filtered by feature flags and workspace policy. Cursor receives `fast`
   `true` or `false` for every model that has the option.
 - Ultracode is a separate on/off control for Claude Code, not an effort level,
   and defaults off. On, `claudeSdkOptions` sends `ultracode` with
@@ -317,12 +323,34 @@ architecture change (see Changes).
   Relay reports no login deadline because every supported CLI refreshes its
   tokens. An explicit credential recheck
   uses `account/read` with `refreshToken: true` on the shared Codex app-server.
-  `server/lib/usage.js` separately reads and may refresh OAuth credentials for
-  quota reporting and keepalive. Claude's come through `server/lib/claude-credentials.js`, which on
+  `account/rateLimits/read` supplies window percentages and reset times.
+  Only an unsupported method permits the legacy Codex HTTP quota read.
+  Relay delegates Codex credential refresh to the CLI, including keepalive.
+  Claude's credentials come through `server/lib/claude-credentials.js`, which on
   macOS reads and writes the login Keychain; the first read asks the Mac's
   desktop session to allow `security` access. A token or account identity value must never
   reach Relay's API or app, because agent credentials and account details stay
   on the backend host rather than being shared with every connected device.
+
+### Codex workspaces
+
+- `GET /api/codex/workspaces` uses experimental `accountSession/list` for
+  the active login only. `POST /api/codex/workspaces/switch` takes Relay
+  `fromId` and `id`, validates membership again and calls `accountSession/switch`
+  with browser login disabled. Only opaque ids, kinds, ordinals and availability
+  reach clients. Private `codex-workspaces.json` stores local ids by fingerprint.
+- The switch is host-wide. Reject it during Codex work, including queued turns,
+  Swarms and child work. Check the optional `X-Codex-Space` on writes and
+  validate the active login before resuming a bound turn. The original space
+  keeps the legacy `codex` key. Others use `codex:<opaque id>` for session
+  lists, settings, CLI threads and history. Search and reset schedules filter
+  by active space. A local Codex Swarm member stays bound to its first space.
+  Workdirs, files and the Swarm transcript remain shared on the host.
+- On change, release Codex pins, clear model and quota state, and broadcast
+  `codex_workspace_changed`. SSE ready also carries `codexSpaceId`. The
+  Flutter controller discards stale responses and queued sends, reloads
+  conversations and resets quota. The picker appears above the composer
+  only when the active login has multiple spaces.
 
 ### Backend modules and persistence
 
@@ -530,7 +558,9 @@ architecture change (see Changes).
 | Always-on sessions (up to 3 solo-chat sessions per backend in memory; exempt from idle close, LRU eviction, and per-pool caps; chat header pin toggle and Home list with jump-to-session and unpin; hidden against older backends returning 404) | always-on-sessions, session-slots, agents, routes/sessions, core/models/always_on_session, core/backend, features/chat | active |
 | Message Copy (all settled replies) and Edit (user messages: text back into the composer, nothing rewritten) | features/chat | active |
 | Claude's questions and plan approval as a card in solo chat: one tap for a single choice, or type an answer; a plan is approved together with the permission tier it runs on; push alert when no device has the workspace open | agents (claudeToolGate), agent-turn, routes/chat (`/api/chat/answer`), core/models/chat_message, chat/ask_card, chat/bot_chat_controller | active |
-| Send now: a queued message goes into Claude's running turn | claude-session-pool (steer), routes/chat (`/api/chat/steer`), chat/bot_chat_controller, chat/bot_message_bubble | active |
+| Codex workspace picker and separate solo sessions | codex-workspaces, routes/meta, chat/codex_space_picker, bot_chat_controller | active |
+| Codex model speed tiers and official quota windows | agent-options, model-discovery, codex-session-pool, usage, chat/agent_controls, quota | active |
+| Send now: a queued message goes into a running Claude or Codex turn | claude-session-pool, codex-session-pool (steer), routes/chat (`/api/chat/steer`), chat/bot_chat_controller, chat/bot_message_bubble | active |
 | Background task list for Claude Code (count beside the context meter, shown only while tasks run; Stop per task) | claude-session-pool (tasks, stopTask), routes/chat, chat/bot_chat_screen | active |
 | Slash command menu for Claude Code (typing `/` lists and filters the commands of the CLI, the user, the project and plugins) | agents (agentCommands), routes/meta (`/api/agent-commands`), chat/chat_input_bar | active |
 | Per-session agent controls (model/effort/permission/fast, and Ultracode for Claude Code) | agent-options, agent-settings, chat/agent_controls | active |
@@ -595,6 +625,7 @@ navigation on 2026-11-09.
 - `npm --prefix server run lint` -> exit 0, no problems reported
 - `node --test server/test/usage-backoff.test.js` -> repeated usage queries without a Claude login log once, then retry when the credential file appears. The test uses a temporary home and simulates an empty macOS Keychain.
 - `npm --prefix server test` -> "# fail 0"; includes browser startup/shutdown and token-revocation cleanup, ACP settings/background serialization, cancellation during interactions, prompt-failure recovery and trajectory-discovery backoff.
+- `(cd server && node --test test/codex-workspaces.test.js test/codex-usage.test.js test/quota-schedules.test.js)` verifies workspace locks, isolation, rate-limit privacy and schedule selection. Flutter's `ask_and_steer_test.dart`, `agent_controls_test.dart` and `quota_usage_screen_test.dart` cover cross-device switching, steering, speed choices and usage.
 - `(cd server && node --test test/codex-session-pool.test.js test/agents.test.js test/agent-turn.test.js)` -> "# fail 0"; covers automatic Codex turns, child-work idle retention, turn-id isolation, cancellation, completed-item text and background reply delivery.
 - `npm --prefix server audit --omit=dev --audit-level=high` -> no high or critical production dependency vulnerabilities
 - `(cd server && node --test test/group-peer.test.js)` -> "# fail 0"; covers a remote member's turn, cancel forwarded to the peer, PEER_NOT_LINKED / PEER_UNAUTHORIZED / PEER_UNREACHABLE with the other members unaffected, mentions in both directions, nothing created on a failed add, and the peer token absent from state, history, events, responses and logs.

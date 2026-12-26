@@ -153,3 +153,44 @@ test('keepalive doubles the gap after a ping that starts no window', async (t) =
   keepalive.stop();
   assert.equal(primes, 3);
 });
+
+test('a workspace switch retires the previous Codex keepalive and reset baseline', async (t) => {
+  const name = `switch-${process.pid}`;
+  t.after(() => fs.rmSync(path.join(__dirname, '..', `quota-state-${name}.json`), { force: true }));
+  t.mock.method(console, 'log', () => {});
+  const resets = [];
+  const watch = createQuotaWatch({ name, onReset: async (_message, info) => resets.push(info.prev) });
+  await watch.observe('codex', { utilization: 80 });
+  let finish;
+  let reads = 0;
+  let primes = 0;
+  const keepalive = startCodexQuotaKeepalive({
+    readUsage: () => ++reads === 1
+      ? new Promise((resolve) => { finish = resolve; })
+      : { utilization: 20, resetsAt: new Date(Date.now() + 90000).toISOString() },
+    prime: async () => { primes += 1; },
+    onUsage: (usage) => watch.observe('codex', usage),
+  });
+  t.after(() => keepalive.stop());
+  watch.reset('codex');
+  keepalive.restart();
+  finish({ utilization: 0 });
+  await new Promise(setImmediate);
+  assert.equal(reads, 2);
+  assert.equal(primes, 0);
+  assert.deepEqual(resets, []);
+  await watch.observe('codex', { utilization: 0 });
+  assert.deepEqual(resets, [20]);
+});
+
+test('a blocked Codex reading cannot trigger a reset or scheduled send', async () => {
+  const calls = [];
+  const service = startCodexQuotaKeepalive({
+    readUsage: async () => ({ utilization: 0, canPrime: false }),
+    prime: async () => calls.push('prime'),
+    onUsage: async () => calls.push('reset'),
+  });
+  await new Promise(setImmediate);
+  service.stop();
+  assert.deepEqual(calls, []);
+});

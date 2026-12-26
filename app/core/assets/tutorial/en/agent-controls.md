@@ -3,7 +3,7 @@ title: Model, effort, permission and Fast mode
 category: Chat
 order: 330
 summary: Each session's model, reasoning effort, permission tier and Fast mode, and how agents differ.
-keywords: model, effort, reasoning, ultracode, workflow, permission, fast mode, legacy models, payment
+keywords: model, effort, reasoning, ultracode, workflow, permission, fast mode, speed, ultrafast, legacy models, payment
 ---
 
 Tap the **+** left of the composer. The first row holds the controls the current agent supports; each opens a selection page.
@@ -53,7 +53,10 @@ Pick by task: a read-only tier when you only want to look at code, an editing ti
 
 ## Fast mode
 
-Claude Code, Codex and Cursor offer Fast mode, off by default. It trades higher usage or cost for faster responses, and depends on the model, CLI version and account. It appears only in solo chat. For Claude Code the switch is off with a reason when the model or the account does not have it.
+Open **+ → Model** in solo chat to change speed. Faster responses can use more quota or credits.
+
+- **Codex** starts at **Standard**. The current model and ChatGPT workspace determine whether **Fast** and **Ultrafast** appear. If the selected speed becomes unavailable, Relay uses Standard. Older Relay backends show the Fast mode switch.
+- **Claude Code** and **Cursor** have a Fast mode switch, off by default. For Claude Code, the switch shows a reason when the model or account does not support it.
 
 ## Update CLI
 
@@ -62,7 +65,7 @@ The last button in the row, **Update CLI**, runs that CLI's self-update on the b
 ## When settings take effect
 
 - Claude Code: applies from the next turn, without a restart. A change to or from Bypass, or turning on Ultracode under Auto-accept edits, restarts its process and resumes the same conversation; running background tasks end.
-- Codex: model, effort and Fast mode apply per turn; changing the sandbox reopens the conversation.
+- Codex applies model, effort and speed on the next turn. Changing the sandbox reopens the conversation.
 - Cursor: each combination runs in its own process, and switching resumes the conversation in the matching one. Relay uses its own Cursor config directory, so the host's `~/.cursor` defaults never change.
 - OpenCode, Hermes: apply directly, without a restart.
 

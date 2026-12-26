@@ -20,6 +20,7 @@ const {
   clearHistory,
   flushHistory,
   recentWorkdirs,
+  searchHistory,
 } = require('../lib/history');
 
 test('recentWorkdirs lists each workdir once, latest message first', () => {
@@ -220,4 +221,19 @@ test('history cache, flush, trimming, metadata, and streaming finalization', asy
     assert.equal(readHistory(key)[0].metadata.streaming, false);
     assert.equal(readHistory(key)[0].metadata.cancelled, true);
   });
+});
+
+test('search returns only the active Codex space and uses the public agent key', () => {
+  const workdir = '/tmp/codex-spaces';
+  for (const key of ['codex', 'codex:work', 'codex:other', 'claude']) {
+    upsertHistoryMessage(workdir + '\0' + key, {
+      id: key, role: 'user', content: 'search marker', createdAt: new Date().toISOString(),
+    });
+  }
+  const options = { workdir, query: 'marker', agentKey: 'codex' };
+  assert.deepEqual(searchHistory(options).map((item) => item.messageId), ['codex']);
+  const hits = searchHistory({ ...options, codexKey: 'codex:work' });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].agentKey, 'codex');
+  assert.equal(hits[0].messageId, 'codex:work');
 });

@@ -73,3 +73,5 @@ app.*.map.json
 
 # oh-my-claudecode session state
 .omc/
+
+/server/codex-workspaces.json*

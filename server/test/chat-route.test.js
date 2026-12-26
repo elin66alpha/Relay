@@ -41,6 +41,10 @@ before(async () => {
     agentTasks: () => TASKS,
     steerAgent: (...args) => {
       steered.push(args);
+      if (args[0] === 'codex') {
+        if (args[2] === 'lost') return Promise.reject(new Error('sensitive details'));
+        return Promise.resolve(args[2] === 'accepted');
+      }
       return true;
     },
     stopAgentTask: async (agentKey, _scopeKey, taskId) => {
@@ -344,6 +348,29 @@ test('a message joins only a turn that is running', async () => {
   waitingTurn(null, { group: true });
   assert.equal(await steer(), 404, 'a Swarm round');
   assert.deepEqual(steered, []);
+  activeRequests.clear();
+});
+
+test('Codex steer checks workdir and solo turn and waits for the CLI decision', async () => {
+  const steer = (prompt, dir) =>
+    api('POST', '/api/chat/steer', { requestId: 'r1', prompt }, dir);
+  const codex = { agent: agents.codex, session: sessions[0], recordHistory: true };
+  waitingTurn(null, { ...codex, recordHistory: false });
+  assert.equal((await steer('accepted')).status, 409);
+  waitingTurn(null, { ...codex, session: sessions[2] });
+  assert.equal((await steer('accepted')).status, 409);
+  waitingTurn(null, codex);
+  assert.equal((await steer('accepted', '/elsewhere')).status, 404);
+  assert.equal((await steer('x'.repeat(MAX_PROMPT_BYTES + 1))).status, 413);
+  assert.deepEqual(steered, []);
+  assert.equal((await steer('rejected')).status, 409);
+  const lost = await steer('lost');
+  assert.equal(lost.status, 502);
+  assert.equal((await lost.json()).code, 'STEER_UNCONFIRMED');
+  assert.equal((await steer('accepted')).status, 200);
+  assert.deepEqual(steered.splice(0), ['rejected', 'lost', 'accepted'].map(
+    (prompt) => ['codex', 'scope', prompt],
+  ));
   activeRequests.clear();
 });
 

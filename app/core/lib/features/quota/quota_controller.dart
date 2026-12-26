@@ -8,8 +8,10 @@ class QuotaController extends ChangeNotifier {
 
   final BackendClient _backendClient;
   int _quotaScheduleRevision = 0;
+  int _codexWorkspaceRevision = 0;
 
   int get quotaScheduleRevision => _quotaScheduleRevision;
+  int get codexWorkspaceRevision => _codexWorkspaceRevision;
 
   UsageReport? _lastUsageReport;
   // Bumped on a machine switch, so a reply still in flight from the previous
@@ -27,14 +29,19 @@ class QuotaController extends ChangeNotifier {
   /// queried separately can land one at a time.
   Future<UsageReport> usageReport({String? source}) async {
     final int generation = _reportGeneration;
+    final int revision = _codexWorkspaceRevision;
     final UsageReport report = await _backendClient.usageReport(source: source);
     if (generation != _reportGeneration) return report;
     final UsageReport? last = _lastUsageReport;
+    if (revision != _codexWorkspaceRevision &&
+        (source == null || source == 'codex')) {
+      return last ?? report.withoutAgent('codex');
+    }
     return _lastUsageReport =
         source == null || last == null ? report : last.merge(report);
   }
 
-  Future<List<QuotaSchedule>> quotaSchedules() =>
+  Future<QuotaScheduleSnapshot> quotaSchedules() =>
       _backendClient.quotaSchedules();
 
   Future<QuotaSchedule> createQuotaSchedule({
@@ -42,6 +49,7 @@ class QuotaController extends ChangeNotifier {
     required String agentKey,
     required String sessionId,
     required String prompt,
+    String? codexSpaceId,
     String? targetResetsAt,
     bool replaceExisting = false,
   }) async {
@@ -50,6 +58,7 @@ class QuotaController extends ChangeNotifier {
       agentKey: agentKey,
       sessionId: sessionId,
       prompt: prompt,
+      codexSpaceId: codexSpaceId,
       targetResetsAt: targetResetsAt,
       replaceExisting: replaceExisting,
     );
@@ -66,5 +75,13 @@ class QuotaController extends ChangeNotifier {
   void quotaSchedulesChanged() {
     _quotaScheduleRevision += 1;
     notifyListeners();
+  }
+
+  /// Switch only the Codex meters and schedules. Other agents may still have
+  /// independent requests in flight on this machine.
+  void codexWorkspaceChanged() {
+    _codexWorkspaceRevision += 1;
+    _lastUsageReport = _lastUsageReport?.withoutAgent('codex');
+    quotaSchedulesChanged();
   }
 }

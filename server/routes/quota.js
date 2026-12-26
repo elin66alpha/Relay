@@ -14,6 +14,7 @@ module.exports = function createQuotaRouter(ctx) {
     sendEvent,
   } = ctx;
   const router = express.Router();
+  const space = () => ctx.codexWorkspaces?.namespace() || '';
 
   router.get('/api/usage', async (req, res) => {
     try {
@@ -26,7 +27,10 @@ module.exports = function createQuotaRouter(ctx) {
 
   router.get('/api/quota-schedules', (req, res) => {
     const workdir = eventWorkdir(req);
-    return res.json({ workdir, schedules: listQuotaSchedules({ workdir }) });
+    return res.json({
+      workdir, codexSpaceId: ctx.codexWorkspaces?.activeId() || '',
+      schedules: listQuotaSchedules({ workdir, codexSpace: space() }),
+    });
   });
 
   router.post('/api/quota-schedules', (req, res) => {
@@ -39,6 +43,11 @@ module.exports = function createQuotaRouter(ctx) {
         code: 'INVALID_QUOTA_SOURCE',
       });
     }
+    if ((sourceKey === 'codex' || agentKey === 'codex') &&
+        typeof req.body.codexSpaceId === 'string' &&
+        req.body.codexSpaceId !== (ctx.codexWorkspaces?.activeId() || '')) {
+      return res.status(409).json({ code: 'CODEX_SPACE_CHANGED', error: 'Refresh the Codex workspace.' });
+    }
     const scope = resolveAgentScope(req, res, {
       agentKey,
       sessionId: requestedSessionId,
@@ -48,6 +57,7 @@ module.exports = function createQuotaRouter(ctx) {
     const { agent, workdir, session: chatSession } = scope;
     try {
       const schedule = createQuotaSchedule({
+        codexSpace: space(),
         sourceKey,
         agentKey: agent.key,
         sessionId: chatSession.id,
@@ -78,7 +88,7 @@ module.exports = function createQuotaRouter(ctx) {
       return res.status(400).json({ error: 'id is required' });
     }
     try {
-      const schedule = cancelQuotaSchedule(id);
+      const schedule = cancelQuotaSchedule(id, space());
       if (!schedule) {
         return res.status(404).json({
           error: 'scheduled message not found',

@@ -106,9 +106,25 @@ const FAST_CHOICES = [
 ];
 const FAST_MODES = {
   claude: FAST_CHOICES,
-  codex: FAST_CHOICES,
   cursor: FAST_CHOICES,
 };
+
+// Keep the original on/off ids for stored settings and older clients. Codex
+// names Fast "priority" on newer models. Standard always overrides the host's
+// default, including when a previously selected tier disappears.
+function codexSpeeds(model) {
+  const tiers = model?.serviceTiers ?? ['fast'];
+  const options = [{ id: 'off', label: 'Standard', serviceTier: 'default' }];
+  if (tiers.includes('priority') || tiers.includes('fast')) {
+    options.push({
+      id: 'on', label: 'Fast', serviceTier: tiers.includes('priority') ? 'priority' : 'fast',
+    });
+  }
+  if (tiers.includes('ultrafast')) {
+    options.push({ id: 'ultrafast', label: 'Ultrafast', serviceTier: 'ultrafast' });
+  }
+  return options;
+}
 
 // Ultracode is a Claude Code setting beside the effort level, not a level: with
 // it on, Claude plans multi-agent workflows for substantive tasks. The CLI
@@ -471,7 +487,7 @@ function groupsFor(agentKey, settings) {
     model: models,
     effort: effortOptionsFor(agentKey, selectedModel),
     permission: permissionsFor(agentKey),
-    fast: FAST_MODES[agentKey] || [],
+    fast: agentKey === 'codex' ? codexSpeeds(selectedModel) : FAST_MODES[agentKey] || [],
     ultracode: ULTRACODE_MODES[agentKey] || [],
     defaults,
     selectedModel,
@@ -485,7 +501,9 @@ function describeAgent(agentKey) {
     list.map(({ id, label, description }) => ({ id, label, description }));
   const effortByModel = {};
   const defaultEffortByModel = {};
+  const speedByModel = {};
   for (const model of groups.model) {
+    if (agentKey === 'codex') speedByModel[model.id] = strip(codexSpeeds(model));
     const efforts = effortOptionsFor(agentKey, model);
     if (Array.isArray(model.efforts) || efforts.length) {
       effortByModel[model.id] = strip(efforts);
@@ -517,6 +535,7 @@ function describeAgent(agentKey) {
     effort: strip(groups.effort),
     effortByModel,
     defaultEffortByModel,
+    ...(agentKey === 'codex' && { speedByModel }),
     permission: strip(groups.permission),
     fast: strip(groups.fast),
     ultracode: strip(groups.ultracode),
@@ -544,7 +563,10 @@ function normalizeSettings(agentKey, settings) {
       }
     }
   }
-  const groups = groupsFor(agentKey, s);
+  return settingsForGroups(agentKey, s, groupsFor(agentKey, s));
+}
+
+function settingsForGroups(agentKey, s, groups) {
   const out = {};
   const model = pick(groups.model, s.model, groups.defaults.model);
   if (model) out.model = model.id;
@@ -681,13 +703,14 @@ const CODEX_SANDBOXES = {
 };
 
 function codexSessionOptions(settings) {
-  const chosen = normalizeSettings('codex', settings);
+  const groups = groupsFor('codex', settings);
+  const chosen = settingsForGroups('codex', settings || {}, groups);
   return {
-    model: chosen.model || null,
+    model: groups.selectedModel?.args?.[1] || chosen.model || null,
     effort: chosen.effort || null,
     sandbox: CODEX_SANDBOXES[chosen.permission] || 'workspace-write',
     approvalPolicy: 'never',
-    serviceTier: chosen.fast === 'on' ? 'fast' : 'default',
+    serviceTier: groups.fast.find((option) => option.id === chosen.fast).serviceTier,
     // Only reachable if codex asks anyway; the unsandboxed tiers say yes.
     approve: chosen.permission === 'full-access',
   };

@@ -294,3 +294,23 @@ test('a schedule fails instead of sending when its agent, session or turn is gon
   assert.equal(statusOf(failingTurn.id).status, 'failed');
   assert.equal(statusOf(failingTurn.id).error, 'agent crashed');
 });
+
+test('Codex resets only see scheduled prompts in the active ChatGPT space', () => {
+  const original = makeSchedule({ sourceKey: 'codex', agentKey: 'codex' });
+  const other = makeSchedule({ sourceKey: 'codex', agentKey: 'codex', codexSpace: 'other' });
+  assert.deepEqual(dueQuotaSchedulesForReset('codex').map((s) => s.id), [original.id]);
+  assert.deepEqual(dueQuotaSchedulesForReset('codex', new Date(), 'other').map((s) => s.id), [other.id]);
+  assert.throws(() => cancelQuotaSchedule(other.id), { code: 'SCHEDULE_NOT_PENDING' });
+  assert.equal(listQuotaSchedules({ codexSpace: 'other' })[0].status, 'pending');
+});
+
+test('retargeting a shared reset to Codex binds the replacement to the active space', () => {
+  const shared = makeSchedule();
+  const scoped = makeSchedule({ replaceExisting: true, agentKey: 'codex', codexSpace: 'B' });
+  assert.equal(shared.id, scoped.id);
+  assert.equal(dueQuotaSchedulesForReset('claude').length, 0);
+  assert.equal(dueQuotaSchedulesForReset('claude', new Date(), 'B')[0].id, shared.id);
+  const restored = makeSchedule({ replaceExisting: true, codexSpace: 'B' });
+  assert.equal(restored.id, shared.id);
+  assert.equal(dueQuotaSchedulesForReset('claude')[0].agentKey, 'claude');
+});

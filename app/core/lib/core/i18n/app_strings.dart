@@ -33,6 +33,21 @@ class AppStrings {
   String get home => isZh ? '首页' : 'Home';
   String get tutorialHomeTitle => isZh ? '浏览全部教程' : 'Browse all articles';
   String get notConnected => isZh ? '未连接机器' : 'No machine connected';
+  String get codexSpaces => isZh ? 'Codex 空间' : 'Codex workspaces';
+  String codexSpace(bool personal, int number) => personal
+      ? (isZh ? '个人空间 $number' : 'Personal $number')
+      : (isZh ? '组织空间 $number' : 'Organization $number');
+  String get codexSwitchHint => isZh
+      ? '切换会影响连接此后端的所有设备。每个空间有单独的聊天记录，项目目录保持不变。'
+      : 'Switching affects all devices on this backend. Each workspace has its own chats. The project folder stays the same.';
+  String get codexSpaceLogin =>
+      isZh ? '空间不可用，请在后端主机检查登录' : 'Unavailable. Check the login on the host.';
+  String get codexSpaceBusy => isZh
+      ? '请等待所有 Codex 任务结束后再切换'
+      : 'Wait for all Codex tasks to finish before switching.';
+  String get codexSpaceFailed => isZh
+      ? '未能确认 Codex 空间，请刷新后重试'
+      : 'Could not confirm the Codex workspace. Refresh and try again.';
   String get cliAgents => isZh ? 'CLI 智能体' : 'CLI agents';
   String unavailableAgentsCount(int count) =>
       isZh ? '另有 $count 个不可用' : '$count unavailable';
@@ -422,6 +437,13 @@ class AppStrings {
   String get agentEffort => isZh ? '思考' : 'Effort';
   String get agentPermission => isZh ? '权限' : 'Permission';
   String get agentFastMode => isZh ? '快速模式' : 'Fast mode';
+  String get agentSpeed => isZh ? '响应速度' : 'Speed';
+  String agentSpeedLabel(String id, String label) => switch (id) {
+        'off' => isZh ? '标准' : 'Standard',
+        'on' => isZh ? '快速' : 'Fast',
+        'ultrafast' => isZh ? '极速' : 'Ultrafast',
+        _ => label,
+      };
   String get agentFastModeHint =>
       isZh ? '以更高用量或费用换取更快响应' : 'Faster responses with increased usage or cost';
   String agentNoFast(String reason) => switch (reason) {
@@ -484,6 +506,12 @@ class AppStrings {
       : 'To change the plan, type what you want below.';
   String get queuedFollowUp => isZh ? '排队中' : 'Queued';
   String get sendNow => isZh ? '立即发送' : 'Send now';
+  String get steerRefused => isZh
+      ? 'Codex 当前无法接收补充指令，已放回输入框。'
+      : 'Codex cannot take this message now. It is back in the composer.';
+  String get steerUnknown => isZh
+      ? '无法确认 Codex 是否收到，请查看回复后再决定是否重发。'
+      : 'Delivery to Codex is uncertain. Check the reply before resending.';
   String get turnEnding => isZh
       ? '这一轮正在结束，消息会在结束后自动发送。'
       : 'This turn is ending. Your message goes out right after it.';

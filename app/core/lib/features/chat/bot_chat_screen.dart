@@ -31,6 +31,7 @@ import 'bot_message_bubble.dart';
 import 'chat_links.dart';
 import 'chat_input_bar.dart';
 import 'cli_agents_drawer.dart';
+import 'codex_space_picker.dart';
 import 'context_meter.dart';
 import 'history_search_dialog.dart';
 import 'home_navigation_page.dart';
@@ -237,6 +238,10 @@ class _BotChatScreenState extends State<BotChatScreen>
   }
 
   Future<void> _send() async {
+    if (widget.chatController.agent.key == 'codex' &&
+        widget.chatController.switchingSpace) {
+      return;
+    }
     final String text = _input.text;
     _input.clear();
     await widget.chatController.sendUserText(text);
@@ -258,12 +263,33 @@ class _BotChatScreenState extends State<BotChatScreen>
   }
 
   Future<void> _sendQueuedNow(ChatMessage message) async {
+    final bool codex = widget.chatController.agent.key == 'codex';
     try {
       await widget.chatController.steerQueued(message);
     } on BackendException catch (err) {
-      if (err.code != 'NOT_STEERABLE' && err.code != 'REQUEST_NOT_FOUND') {
+      if (!mounted) return;
+      final bool refused =
+          err.code == 'NOT_STEERABLE' || err.code == 'REQUEST_NOT_FOUND';
+      if (codex) {
+        // A failed HTTP request might have reached Codex. Preserve both this
+        // correction and anything else the user started typing for review.
+        final String draft = _input.text;
+        final String text =
+            draft.isEmpty ? message.content : '${message.content}\n$draft';
+        _input.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              refused ? context.l10n.steerRefused : context.l10n.steerUnknown,
+            ),
+          ),
+        );
+      } else if (!refused) {
         _showError(err);
-      } else if (mounted) {
+      } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(context.l10n.turnEnding)),
         );
@@ -314,6 +340,10 @@ class _BotChatScreenState extends State<BotChatScreen>
     }
   }
 
+  String? _visibleMachine;
+  String? _visibleSpace;
+  final Map<String, String> _codexDrafts = <String, String>{};
+
   // A streaming reply notifies many times per second. Calling animateTo on each
   // notification restarts the animation every frame, which is the main source
   // of scroll jank (and it gets worse as the list grows). Instead, coalesce to
@@ -323,6 +353,26 @@ class _BotChatScreenState extends State<BotChatScreen>
   // The list is reverse:true, so the bottom (newest message) is offset 0
   // (minScrollExtent) and scrolling up to older messages increases the offset.
   void _onChatChanged() {
+    final BotChatController chat = widget.chatController;
+    // On the first visit from Home the drawer selects the agent before
+    // loadFor binds a machine. _syncContext cannot subscribe until now.
+    if (_visibleMachine != chat.machine?.id) {
+      _visibleMachine = chat.machine?.id;
+      if (_visibleMachine != null && !isDemoMachine(chat.machine)) {
+        chat.connectEvents();
+      }
+    }
+    final String? next = chat.agent.key == 'codex' ? chat.codexSpaceId : null;
+    if (next != _visibleSpace) {
+      if (_visibleSpace != null) {
+        _codexDrafts[_visibleSpace!] = _input.text;
+        _input.clear();
+      }
+      if (next != null && _codexDrafts.containsKey(next)) {
+        _input.text = _codexDrafts.remove(next)!;
+      }
+      _visibleSpace = next;
+    }
     if (_autoScrollQueued) return;
     _autoScrollQueued = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -806,36 +856,48 @@ class _BotChatScreenState extends State<BotChatScreen>
                           widget.chatController.messages,
                           contextWindow: widget.chatController.contextWindow,
                         );
+                        final BotChatController chat = widget.chatController;
                         return ChatInputBar(
+                          key: ValueKey<String?>(
+                            agentKey == 'codex' ? chat.codexSpaceId : null,
+                          ),
                           allowAttachments:
                               !isDemoMachine(widget.chatController.machine),
                           acrylic: acrylic,
                           controller: _input,
                           focusNode: _inputFocus,
-                          header: Row(
+                          header: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
-                              Expanded(
-                                child: showQuota
-                                    ? QuotaStrip(
-                                        // A new host starts a fresh strip that
-                                        // fetches its own quota at once.
-                                        key: ValueKey<String?>(
-                                          widget.chatController.machine?.id,
-                                        ),
-                                        quotaController: widget
-                                            .chatController.quotaController,
-                                        agentKey: agentKey,
-                                        busy: widget.chatController.isThinking,
-                                      )
-                                    : const SizedBox.shrink(),
+                              if (agentKey == 'codex')
+                                CodexSpacePicker(chat: chat),
+                              Row(
+                                children: <Widget>[
+                                  Expanded(
+                                    child: showQuota
+                                        ? QuotaStrip(
+                                            // A new host starts a fresh strip that
+                                            // fetches its own quota at once.
+                                            key: ValueKey<String?>(
+                                              widget.chatController.machine?.id,
+                                            ),
+                                            quotaController: widget
+                                                .chatController.quotaController,
+                                            agentKey: agentKey,
+                                            busy: widget
+                                                .chatController.isThinking,
+                                          )
+                                        : const SizedBox.shrink(),
+                                  ),
+                                  if (widget.chatController.tasks.isNotEmpty)
+                                    _TasksButton(
+                                      count: widget.chatController.tasks.length,
+                                      onPressed: _showTasks,
+                                    ),
+                                  if (contextMeterSupports(agentKey))
+                                    ContextMeter(usage: contextUsage),
+                                ],
                               ),
-                              if (widget.chatController.tasks.isNotEmpty)
-                                _TasksButton(
-                                  count: widget.chatController.tasks.length,
-                                  onPressed: _showTasks,
-                                ),
-                              if (contextMeterSupports(agentKey))
-                                ContextMeter(usage: contextUsage),
                             ],
                           ),
                           backend: widget.chatController.backend,

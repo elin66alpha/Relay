@@ -45,6 +45,7 @@ const scriptedProgress = new Map();
 const notified = [];
 const purgedCalls = [];
 let validateWorkdirOverride = null;
+let currentSpace = '';
 
 function buildContext() {
   const runningScopes = new Set();
@@ -81,6 +82,11 @@ function buildContext() {
 
   return {
     ...groups,
+    codexWorkspaces: {
+      namespace: () => currentSpace,
+      activeId: () => currentSpace,
+      isSwitching: () => false,
+    },
     MAX_PROMPT_BYTES: 100 * 1024,
     activeRequests: new Map(),
     agentTurnDependencies,
@@ -595,4 +601,23 @@ test('changing members without configs keeps each member\'s stored config', asyn
   const replaced = cleared.groups.find((g) => g.id === group.id).memberConfigs.claude;
   assert.equal(replaced.nickname, 'Builder');
   assert.equal(replaced.prompt, undefined);
+});
+
+test('a local Codex member stays bound to its initial workspace, including after re-adding it', async (t) => {
+  t.after(() => { currentSpace = ''; });
+  currentSpace = 'work';
+  const { group } = await (await api('POST', '/api/groups', {
+    name: 'Scoped group', members: ['codex', 'claude'],
+  })).json();
+  const groupId = group.id;
+  assert.equal(group.codexSpace, currentSpace);
+  await api('POST', '/api/groups/members', { groupId, members: ['claude'] });
+  currentSpace = 'personal';
+  await api('POST', '/api/groups/members', { groupId, members: ['claude', 'codex'] });
+  const rejected = await api('POST', '/api/group/chat', { groupId, prompt: '@codex continue' });
+  assert.equal(rejected.status, 409);
+  assert.equal((await rejected.json()).code, 'CODEX_SPACE_CHANGED');
+  currentSpace = 'work';
+  const accepted = await api('POST', '/api/group/chat', { groupId, prompt: '@codex continue' });
+  assert.equal(accepted.status, 200);
 });

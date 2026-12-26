@@ -40,7 +40,7 @@ function threadOptions(req) {
   return options;
 }
 
-function createCodexDriver(rpc) {
+function createCodexDriver(rpc, onAccountEvent) {
   function replayPending(turn) {
     const held = turn.pendingMessages;
     delete turn.pendingMessages;
@@ -79,14 +79,52 @@ function createCodexDriver(rpc) {
   }
 
   return {
-    initialize() {
-      return rpc.request('initialize', { clientInfo: CLIENT_INFO });
+    async initialize() {
+      await rpc.request('initialize', {
+        clientInfo: CLIENT_INFO, capabilities: { experimentalApi: true },
+      }, 15000);
+      rpc.notify('initialized', {});
+    },
+
+    listSpaces(refreshWorkspaceMetadata = false) {
+      return rpc.request('accountSession/list', { refreshWorkspaceMetadata }, 12000);
+    },
+
+    switchSpace({ sessionId, accountId }) {
+      return rpc.request('accountSession/switch', { sessionId, accountId, allowBrowserLogin: false }, 30000);
+    },
+
+    readRateLimits() {
+      return rpc.request('account/rateLimits/read', {}, 15000);
+    },
+
+    async listModels() {
+      const data = [];
+      let cursor;
+      do {
+        const page = await rpc.request('model/list', { cursor }, 8000);
+        data.push(...page.data);
+        cursor = page.nextCursor;
+      } while (cursor);
+      // model/list still advertises tiers disabled by the host or workspace.
+      // Older servers share the fast_mode policy across both accelerated tiers.
+      const [features, policy] = await Promise.all([
+        rpc.request('experimentalFeature/list', {
+          names: ['fast_mode', 'ultrafast_mode'],
+        }, 8000).catch(() => null),
+        rpc.request('configRequirements/read', {}, 8000).catch(() => null),
+      ]);
+      const enabled = (name) => policy?.requirements?.featureRequirements?.[name] !== false &&
+        !features?.data?.some((item) => item.name === name && item.enabled === false);
+      const fast = enabled('fast_mode');
+      const ultrafast = enabled('ultrafast_mode') && (policy?.supportsIndependentSpeedModes || fast);
+      return { data, speedPolicy: { fast, ultrafast } };
     },
 
     readAccount(options = {}) {
       return rpc.request('account/read', {
         refreshToken: options.refreshToken === true,
-      });
+      }, 15000);
     },
 
     async openSession(req) {
@@ -97,7 +135,9 @@ function createCodexDriver(rpc) {
             ...threadOptions(req),
           });
           return { sessionId: resumed.thread.id, startedNew: false };
-        } catch (_err) {
+        } catch (err) {
+          // Never silently continue through an account, policy or transport failure.
+          if (!/unknown thread|(?:thread|rollout).*(?:not found|does not exist)|no rollout found/i.test(err.message)) throw err;
           // A stored thread codex no longer has. Start a fresh one rather than
           // failing the turn — the same recovery the per-turn runner did when
           // `exec resume` rejected the id.
@@ -145,6 +185,32 @@ function createCodexDriver(rpc) {
       );
     },
 
+    async steer(entry, turn, text) {
+      // Hold subsequent output until acceptance, including a turn/completed
+      // arriving in the same stdout chunk. Only one steer can be in flight.
+      if (!turn.turnId || turn.pendingMessages) return false;
+      turn.pendingMessages = [];
+      // If the connection drops the agent may already have read the message.
+      // Retrying the original prompt alone would silently undo a correction.
+      turn.emitted = true;
+      try {
+        const result = await rpc.request('turn/steer', {
+          threadId: entry.sessionId,
+          expectedTurnId: turn.turnId,
+          input: [{ type: 'text', text }],
+        }, 10_000);
+        if (result?.turnId !== turn.turnId || entry.turn !== turn) return false;
+        turn.onMessage({ type: 'note', text });
+        return true;
+      } catch (err) {
+        if (err.code === 'AGENT_REQUEST_FAILED') return false;
+        throw err;
+      } finally {
+        if (entry.turn === turn) replayPending(turn);
+        else delete turn.pendingMessages;
+      }
+    },
+
     cancelTurn: interrupt,
 
     deleteSession(sessionId) {
@@ -183,6 +249,14 @@ function createCodexDriver(rpc) {
         return;
       }
 
+      if (msg.method === 'thread/closed') {
+        rpc.sessionClosed(params.threadId);
+        return;
+      }
+      if (msg.method === 'account/updated' || msg.method === 'account/rateLimits/updated') {
+        onAccountEvent?.(msg.method);
+        return;
+      }
       const entry = rpc.sessionFor(params.threadId);
       if (!entry) return;
       // Child completion belongs to the turn that spawned it, even after that
@@ -243,7 +317,7 @@ function createCodexDriver(rpc) {
 }
 
 function createCodexSessionPool(options = {}) {
-  const pool = createStdioAgentPool({ ...options, driver: createCodexDriver });
+  const pool = createStdioAgentPool({ ...options, driver: (rpc) => createCodexDriver(rpc, options.onAccountEvent) });
   return {
     ...pool,
     readAccount(accountOptions = {}) {

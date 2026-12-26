@@ -87,3 +87,42 @@ class AgentSessionList {
     return sessions.isNotEmpty ? sessions.first : AgentSession.fallback();
   }
 }
+
+class CodexSpace {
+  const CodexSpace({
+    required this.id,
+    required this.number,
+    required this.personal,
+    required this.disabled,
+  });
+
+  final String id;
+  final int number;
+  final bool personal;
+  final bool disabled;
+}
+
+class CodexSpaces {
+  const CodexSpaces({this.activeId, this.spaces = const <CodexSpace>[]});
+
+  factory CodexSpaces.fromJson(Object? data) {
+    if (data is! Map || data['spaces'] is! List) return const CodexSpaces();
+    return CodexSpaces(
+      activeId: data['activeId'] as String?,
+      spaces: <CodexSpace>[
+        for (final Map item in (data['spaces'] as List).whereType<Map>())
+          if (item['id'] is String && item['number'] is int)
+            CodexSpace(
+              id: item['id'] as String,
+              number: item['number'] as int,
+              personal: item['kind'] == 'personal',
+              disabled: item['disabled'] == true,
+            ),
+      ],
+    );
+  }
+
+  final String? activeId;
+  final List<CodexSpace> spaces;
+  CodexSpace? get active => spaces.where((s) => s.id == activeId).firstOrNull;
+}

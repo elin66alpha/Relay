@@ -30,7 +30,10 @@ const Map<String, Object?> _ask = <String, Object?>{
 };
 
 void main() {
-  Future<BotChatController> open(_Backend backend) async {
+  Future<BotChatController> open(
+    _Backend backend, {
+    String agent = 'claude',
+  }) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final QuotaController quota = QuotaController(backendClient: backend);
     final BotChatController controller = BotChatController(
@@ -39,15 +42,52 @@ void main() {
     );
     addTearDown(controller.disposeController);
     addTearDown(quota.dispose);
-    await controller.loadFor(defaultCliAgents.first, _machine);
+    await controller.loadFor(
+      defaultCliAgents.firstWhere((CliAgent cli) => cli.key == agent),
+      _machine,
+    );
     controller.connectEvents();
     await pumpEventQueue();
     return controller;
   }
 
+  test(
+      'Codex switches reload Main and a remote switch restores the previous history',
+      () async {
+    final _Backend backend = _Backend()..space = 'personal';
+    final BotChatController chat = await open(backend, agent: 'codex');
+    expect(chat.codexSpaces.active!.personal, isTrue);
+    expect(chat.messages.single.content, 'personal');
+    await chat.switchCodexSpace('personal', 'work');
+    expect(chat.codexSpaces.active!.personal, isFalse);
+    expect(chat.messages.single.content, 'work');
+    expect(chat.switchingSpace, isFalse);
+    backend.space = 'personal';
+    backend.emitShared(
+      'codex_workspace_changed',
+      'main',
+      <String, Object?>{'activeId': 'personal'},
+    );
+    await pumpEventQueue();
+    expect(chat.messages.single.content, 'personal');
+    expect(chat.codexSpaceId, 'personal');
+    backend.fail = BackendException('busy', code: 'CODEX_BUSY');
+    await expectLater(
+      chat.switchCodexSpace('personal', 'work'),
+      throwsA(isA<BackendException>()),
+    );
+    await pumpEventQueue();
+    expect(chat.switchingSpace, isFalse);
+    expect(chat.codexSpaceId, 'personal');
+    expect(chat.messages.single.content, 'personal');
+  });
+
   // Starts a turn that streams until the test ends it.
-  Future<BotChatController> openWithTurn(_Backend backend) async {
-    final BotChatController controller = await open(backend);
+  Future<BotChatController> openWithTurn(
+    _Backend backend, {
+    String agent = 'claude',
+  }) async {
+    final BotChatController controller = await open(backend, agent: agent);
     unawaited(controller.sendUserText('hello'));
     await pumpEventQueue();
     expect(controller.isThinking, isTrue);
@@ -111,6 +151,64 @@ void main() {
       controller.messages.map((ChatMessage m) => m.content),
       <String>['hello', '', 'two'],
     );
+  });
+
+  test(
+      'Codex Send now targets the live request once and never starts another turn',
+      () async {
+    final _Backend backend = _Backend();
+    final BotChatController controller =
+        await openWithTurn(backend, agent: 'codex');
+    final String requestId = backend.requestId!;
+    await controller.sendUserText('Only edit tests');
+    final ChatMessage queued = controller.messages.last;
+    expect(controller.isQueued(queued), isTrue);
+    expect(controller.canSteer, isTrue);
+    await Future.wait(<Future<void>>[
+      controller.steerQueued(queued),
+      controller.steerQueued(queued),
+    ]);
+    expect(backend.steered, <String>['$requestId Only edit tests']);
+    expect(controller.messages, hasLength(2));
+    expect(controller.isThinking, isTrue);
+    backend.reply.complete(
+      ChatReply(
+        requestId: requestId,
+        agentKey: 'codex',
+        agentLabel: 'Codex',
+        content: 'Done',
+      ),
+    );
+    await pumpEventQueue();
+    expect(backend.requestId, requestId);
+    expect(controller.canSteer, isFalse);
+  });
+
+  test('a failed Codex steer goes back to the editor and never auto-sends',
+      () async {
+    final _Backend backend = _Backend();
+    final BotChatController controller =
+        await openWithTurn(backend, agent: 'codex');
+    final String requestId = backend.requestId!;
+    for (final String code in <String>['NOT_STEERABLE', 'NETWORK_TIMEOUT']) {
+      await controller.sendUserText('Do not commit');
+      backend.fail = BackendException('refused', code: code);
+      await expectLater(
+        controller.steerQueued(controller.messages.last),
+        throwsA(isA<BackendException>()),
+      );
+      expect(controller.messages, hasLength(2));
+    }
+    backend.reply.complete(
+      ChatReply(
+        requestId: requestId,
+        agentKey: 'codex',
+        agentLabel: 'Codex',
+        content: 'Done',
+      ),
+    );
+    await pumpEventQueue();
+    expect(backend.requestId, requestId);
   });
 
   test('a turn that fails keeps what the agent wrote', () async {
@@ -280,6 +378,37 @@ class _Backend extends BackendClient {
   /// Thrown by the next answers and steering calls.
   BackendException? fail;
 
+  String? space;
+
+  @override
+  Future<CodexSpaces> codexSpaces() async => CodexSpaces.fromJson(
+        space == null
+            ? null
+            : <String, Object?>{
+                'activeId': space,
+                'spaces': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'id': 'personal',
+                    'kind': 'personal',
+                    'number': 1,
+                  },
+                  <String, Object?>{
+                    'id': 'work',
+                    'kind': 'workspace',
+                    'number': 2,
+                  },
+                ],
+              },
+      );
+
+  @override
+  Future<CodexSpaces> switchCodexSpace(String fromId, String id) async {
+    expect(space, fromId);
+    if (fail != null) throw fail!;
+    space = id;
+    return codexSpaces();
+  }
+
   /// Null fails the fetch.
   ChatHistory? history = const ChatHistory(messages: <ChatMessage>[]);
   String? requestId;
@@ -346,7 +475,9 @@ class _Backend extends BackendClient {
     required String sessionId,
     int? tail,
   }) async =>
-      history ?? (throw BackendException('offline'));
+      space == null
+          ? history ?? (throw BackendException('offline'))
+          : ChatHistory(messages: <ChatMessage>[ChatMessage.user(space!)]);
 
   @override
   Future<ChatReply> sendMessage({

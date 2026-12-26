@@ -152,6 +152,8 @@ function normalizeGroup(raw, now) {
     id,
     name: normalizeName(raw.name, 'Swarm'),
     members,
+    ...(typeof raw.codexSpace === 'string' ? { codexSpace: raw.codexSpace }
+      : members.includes('codex') ? { codexSpace: '' } : {}),
     workdir: typeof raw.workdir === 'string' ? raw.workdir : '',
     memberConfigs: normalizeMemberConfigs(raw.memberConfigs, members),
     peers: normalizePeers(raw.peers, members),
@@ -187,6 +189,7 @@ function groupPayload(group) {
     id: group.id,
     name: group.name,
     members: [...group.members],
+    ...(group.codexSpace != null && { codexSpace: group.codexSpace }),
     workdir: group.workdir || '',
     memberConfigs: normalizeMemberConfigs(group.memberConfigs, group.members),
     peers: normalizePeers(group.peers, group.members),
@@ -260,6 +263,7 @@ function createGroup(workspace, rawName, members, options = {}) {
     id: crypto.randomUUID(),
     name: normalizeName(rawName, nextGroupName(bucket.groups)),
     members: normalizedMembers,
+    ...(normalizedMembers.includes('codex') && { codexSpace: options.codexSpace || '' }),
     workdir: typeof options.workdir === 'string' ? options.workdir : '',
     memberConfigs: normalizeMemberConfigs(options.memberConfigs, normalizedMembers),
     peers: normalizePeers(options.peers, normalizedMembers),
@@ -282,6 +286,9 @@ function setGroupMembers(workspace, groupId, members, options = {}) {
   const bucket = bucketFor(workspace);
   const group = bucket.groups.find((item) => item.id === id);
   if (!group) return null;
+  if (group.codexSpace == null && normalizedMembers.includes('codex')) {
+    group.codexSpace = options.codexSpace || '';
+  }
   group.members = normalizedMembers;
   group.memberConfigs = normalizeMemberConfigs(
     options.memberConfigs,

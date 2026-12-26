@@ -18,6 +18,7 @@ const {
   hermesModelOptions,
   parseClaudeCatalog,
   parseCodexCatalog,
+  setCodexCatalog,
   parseOpenCodeModels,
   parseAgyModels,
   recordCursorCatalog,
@@ -119,6 +120,40 @@ test('Cursor catalog keeps model, effort and fast, and survives on disk', () => 
   recordCursorCatalog([]);
   assert.deepEqual(discoverModels('cursor'), expected, 'an empty answer keeps the list');
   assert.equal(discoverModels('hermes'), null);
+});
+
+test('Codex model/list controls each model’s speed and is replaced on a workspace change', (t) => {
+  const { describeAgent, normalizeSettings, codexSessionOptions } = require('../lib/agent-options');
+  t.after(() => setCodexCatalog(null));
+  setCodexCatalog({ data: [
+    {
+      id: 'full', model: 'gpt-full', defaultServiceTier: 'priority',
+      serviceTiers: [{ id: 'priority' }, { id: 'ultrafast' }, null, { id: 'invalid' }],
+    },
+    { id: 'standard', serviceTiers: [], additionalSpeedTiers: ['fast'] },
+    { id: 'legacy', additionalSpeedTiers: ['fast'] },
+    { id: 'bundled', service_tiers: [{ id: 'priority' }] },
+  ] });
+  const catalog = describeAgent('codex');
+  const speeds = (id) => catalog.speedByModel[id].map((option) => option.id);
+  assert.deepEqual(speeds('full'), ['off', 'on', 'ultrafast']);
+  assert.deepEqual(speeds('standard'), ['off']);
+  assert.deepEqual(speeds('legacy'), ['off', 'on']);
+  assert.deepEqual(speeds('bundled'), ['off', 'on']);
+  const tier = (model, fast) => codexSessionOptions({ model, fast }).serviceTier;
+  assert.equal(tier('full'), 'default');
+  assert.equal(tier('full', 'on'), 'priority');
+  assert.equal(tier('full', 'ultrafast'), 'ultrafast');
+  assert.equal(tier('full', 'invalid'), 'default');
+  assert.equal(codexSessionOptions({ model: 'full' }).model, 'gpt-full');
+  assert.equal(tier('standard', 'on'), 'default');
+  assert.equal(tier('legacy', 'on'), 'fast');
+  assert.equal(tier('bundled', 'ultrafast'), 'default');
+  assert.equal(tier('bundled', 'on'), 'priority');
+
+  setCodexCatalog({ data: [{ id: 'full', serviceTiers: [] }] });
+  assert.equal(normalizeSettings('codex', { model: 'full', fast: 'ultrafast' }).fast, 'off');
+  assert.equal(tier('full', 'on'), 'default');
 });
 
 test('parseCodexCatalog keeps visible models and their ordered effort metadata', () => {

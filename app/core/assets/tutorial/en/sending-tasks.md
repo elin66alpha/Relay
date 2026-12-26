@@ -26,6 +26,8 @@ One session runs one turn at a time. While a reply is running you can still type
 
 With Claude Code a queued message also has **Send now**: it goes into the running turn, where Claude reads it after its current step. The reply quotes it. If the turn was just ending, a new reply answers it.
 
+In a Codex chat, tap **Send now** to [steer the current turn](codex-steering.md). If Codex cannot take it, Relay returns the draft to the composer for review.
+
 ## Stop
 
 While a reply runs, Send becomes **Stop**. Stop interrupts the turn but keeps the conversation, so you can carry on.

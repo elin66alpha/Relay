@@ -11,6 +11,19 @@ const statePath = process.env.FAKE_CODEX_STATE || '';
 const noResume = process.env.FAKE_CODEX_NO_RESUME === '1';
 const accountType = process.env.FAKE_CODEX_ACCOUNT_TYPE || 'chatgpt';
 
+let selected = 'home';
+const workspaceRows = [
+  { accountId: 'home', kind: 'personal' },
+  { accountId: 'work', kind: 'workspace' },
+  { accountId: 'second', kind: 'personal' },
+];
+function accounts() {
+  return { activeSessionId: 'local', sessions: [{
+    sessionId: 'local', isActive: true, selectedWorkspaceAccountId: selected,
+    workspaces: workspaceRows, userId: 'fake-user',
+  }] };
+}
+
 function record(line) {
   if (!statePath) return;
   try {
@@ -266,6 +279,46 @@ function handle(msg) {
     case 'initialize':
       reply({ userAgent: 'fake-codex/0' });
       return;
+    case 'accountSession/list':
+      reply(accounts());
+      return;
+    case 'accountSession/switch':
+      if (params.allowBrowserLogin !== false || params.sessionId !== 'local' ||
+          !workspaceRows.some((row) => row.accountId === params.accountId)) {
+        fail('invalid workspace switch');
+        return;
+      }
+      selected = params.accountId;
+      for (const threadId of threads.keys()) notify('thread/closed', { threadId });
+      threads.clear();
+      notify('account/updated', {});
+      reply(accounts());
+      return;
+    case 'account/rateLimits/read':
+      reply({ rateLimits: { planType: selected === 'work' ? 'team' : 'plus',
+        primary: { windowDurationMins: 300, usedPercent: selected === 'work' ? 10 : 35 },
+        secondary: { windowDurationMins: 10080, usedPercent: 40 } } });
+      return;
+    case 'model/list':
+      reply({
+        data: [{
+          id: params.cursor ? 'next' : 'first',
+          serviceTiers: [{ id: 'priority' }, { id: 'ultrafast' }],
+        }],
+        nextCursor: params.cursor ? null : 'second-page',
+      });
+      return;
+    case 'experimentalFeature/list':
+      reply({ data: [{ name: 'fast_mode', enabled: process.env.FAKE_CODEX_SPEED_POLICY === 'all' }] });
+      return;
+    case 'configRequirements/read':
+      reply({
+        supportsIndependentSpeedModes: process.env.FAKE_CODEX_SPEED_POLICY !== 'shared',
+        requirements: {
+          featureRequirements: { ultrafast_mode: process.env.FAKE_CODEX_SPEED_POLICY !== 'blocked' },
+        },
+      });
+      return;
     case 'account/read':
       record(`account refresh=${params.refreshToken === true}`);
       if (process.env.FAKE_CODEX_AUTH_REJECTED === '1') {
@@ -305,6 +358,25 @@ function handle(msg) {
     case 'turn/start':
       handleTurnStart(msg);
       return;
+    case 'turn/steer': {
+      const { threadId, expectedTurnId, input } = params;
+      const text = input[0].text;
+      record(`steer ${threadId} ${expectedTurnId} ${text}`);
+      if (!expectedTurnId || running.get(threadId) !== expectedTurnId || text === 'reject') {
+        fail('turn no longer accepts steering');
+        return;
+      }
+      if (text === 'mismatch') {
+        reply({ turnId: 'wrong-turn' });
+        return;
+      }
+      reply({ turnId: expectedTurnId });
+      notify('item/agentMessage/delta', {
+        threadId, turnId: expectedTurnId, itemId: 'answer', delta: 'redirected',
+      });
+      finishTurn(threadId, expectedTurnId, 'completed');
+      return;
+    }
     case 'turn/interrupt': {
       record(`interrupt ${params.threadId} ${params.turnId}`);
       if (running.get(params.threadId) === params.turnId) {

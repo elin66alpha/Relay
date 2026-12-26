@@ -65,11 +65,16 @@ function publicSchedule(schedule) {
   };
 }
 
-function listQuotaSchedules({ includeFinished = true, workdir } = {}) {
+function matchesSpace(item, space) {
+  return (item.agentKey !== 'codex' && item.sourceKey !== 'codex') ||
+    (item.codexSpace || '') === space;
+}
+
+function listQuotaSchedules({ includeFinished = true, workdir, codexSpace = '' } = {}) {
   const schedules = readQuotaSchedules();
   const filtered = includeFinished ? schedules : schedules.filter(isActive);
   return filtered
-    .filter((item) => !workdir || item.workdir === workdir)
+    .filter((item) => (!workdir || item.workdir === workdir) && matchesSpace(item, codexSpace))
     .slice()
     .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
     .slice(0, 50)
@@ -106,11 +111,13 @@ function createQuotaSchedule({
   workdir,
   prompt,
   targetResetsAt,
+  codexSpace = '',
   replaceExisting = false,
 }) {
   const now = new Date().toISOString();
   const schedule = {
     id: randomUUID(),
+    codexSpace,
     sourceKey: String(sourceKey || '').trim(),
     agentKey: String(agentKey || '').trim(),
     sessionId: String(sessionId || '').trim(),
@@ -130,6 +137,7 @@ function createQuotaSchedule({
   const existingIndex = schedules.findIndex(
     (item) =>
       item.status === 'pending' &&
+      matchesSpace(item, codexSpace) &&
       item.sourceKey === schedule.sourceKey &&
       item.workdir === schedule.workdir,
   );
@@ -143,6 +151,7 @@ function createQuotaSchedule({
   if (existingIndex !== -1) {
     schedules[existingIndex] = {
       ...schedules[existingIndex],
+      codexSpace: schedule.codexSpace,
       agentKey: schedule.agentKey,
       sessionId: schedule.sessionId,
       sessionName: schedule.sessionName,
@@ -191,9 +200,9 @@ function updateSchedule(id, updater) {
   return publicSchedule(schedules[index]);
 }
 
-function cancelQuotaSchedule(id) {
+function cancelQuotaSchedule(id, codexSpace = '') {
   return updateSchedule(id, (schedule) => {
-    if (schedule.status !== 'pending') {
+    if (schedule.status !== 'pending' || !matchesSpace(schedule, codexSpace)) {
       const err = new Error('only pending scheduled messages can be cancelled');
       err.code = 'SCHEDULE_NOT_PENDING';
       throw err;
@@ -225,13 +234,13 @@ function markQuotaScheduleFailed(id, error) {
   }));
 }
 
-function dueQuotaSchedulesForReset(sourceKey, now = new Date()) {
+function dueQuotaSchedulesForReset(sourceKey, now = new Date(), codexSpace = '') {
   const source = String(sourceKey || '').trim();
   const upperBound = now.getTime() + RESET_GRACE_MS;
   return readQuotaSchedules()
     .filter((schedule) => {
       if (schedule.status !== 'pending') return false;
-      if (schedule.sourceKey !== source) return false;
+      if (schedule.sourceKey !== source || !matchesSpace(schedule, codexSpace)) return false;
       if (!schedule.targetResetsAt) return true;
       const target = new Date(schedule.targetResetsAt).getTime();
       return !Number.isNaN(target) && target <= upperBound;
@@ -242,6 +251,7 @@ function dueQuotaSchedulesForReset(sourceKey, now = new Date()) {
 // Sends every schedule due at a quota reset, one at a time, as a turn of its
 // own in the conversation it was scheduled from.
 function createQuotaScheduleRunner({
+  codexWorkspaces,
   agentTurnDependencies,
   backgroundTurnHandler,
   createNoopResponder,
@@ -336,8 +346,11 @@ function createQuotaScheduleRunner({
 
   return async function processDueQuotaSchedules(info) {
     const sourceKey = info && info.key;
-    const due = dueQuotaSchedulesForReset(sourceKey);
+    const space = codexWorkspaces?.namespace() || '';
+    const due = dueQuotaSchedulesForReset(sourceKey, new Date(), space);
     for (const schedule of due) {
+      if ((sourceKey === 'codex' || schedule.agentKey === 'codex') &&
+          (codexWorkspaces?.isSwitching() || (codexWorkspaces?.namespace() || '') !== space)) continue;
       try {
         await runScheduledQuotaMessage(schedule);
       } catch (err) {

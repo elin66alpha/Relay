@@ -28,6 +28,10 @@ function createQuotaWatch({ name = 'app', onReset }) {
     if (!source || current.utilization == null) return;
     const state = load();
     const prev = state[key];
+    // Commit before yielding. An account change can reset this state while a
+    // push is in flight, and the old reading must not be written back after it.
+    state[key] = current.utilization;
+    store.save(state);
     if (
       prev != null &&
       prev >= MIN_PREV &&
@@ -61,11 +65,16 @@ function createQuotaWatch({ name = 'app', onReset }) {
         console.error(`[quota:${key}] notification failed: ${err.message}`);
       }
     }
-    state[key] = current.utilization;
+  }
+
+  function reset(key) {
+    const state = load();
+    if (!(key in state)) return;
+    delete state[key];
     store.save(state);
   }
 
-  return { observe };
+  return { observe, reset };
 }
 
 module.exports = { createQuotaWatch };

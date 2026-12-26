@@ -4,6 +4,11 @@
 
 ### Added
 
+- **Codex** supports switching workspaces within the active ChatGPT login.
+  Solo chats and reset schedules stay separate. All devices on the backend
+  follow the switch. Model controls show the available Standard, Fast and
+  Ultrafast tiers. Quota usage reads the official Codex rate limits.
+
 - **Ultracode**: the Effort page for Claude Code has an Ultracode switch, off by
   default and saved per session. With it on, Claude plans multi-agent workflows
   for larger tasks at the chosen effort level; they run in the background and
@@ -16,8 +21,8 @@
   closed on every device, a notification says that an answer is needed. After 30
   minutes without an answer Claude carries on alone. Swarms, scheduled messages
   and Relay MCP never wait.
-- **Send now**: a queued message has a Send now link that puts it into Claude's
-  running turn.
+- **Send now**: a queued message has a Send now link that puts it into a running
+  Claude or Codex solo turn.
 - **Background tasks**: while Claude Code has background tasks, their count
   shows above the composer and opens a list with Stop for each.
 - **Slash commands**: typing `/` with Claude Code lists its commands and filters

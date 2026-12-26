@@ -17,7 +17,7 @@ Each source is queried on its own, so each card fills in as soon as its source a
 | Source | Shows |
 |---|---|
 | Claude Code | five-hour and weekly remaining quota and reset times; scheduled messages |
-| Codex | five-hour and weekly remaining quota and reset times; scheduled messages |
+| Codex | remaining percentages and reset times for the active ChatGPT workspace, including any separate model limits |
 | Cursor | one weekly pool on an X plan such as Premium; two pools, Cursor models and API models, on an older plan |
 | Antigravity | the subscription quota for Gemini, Claude/GPT and Argon separately |
 
@@ -28,6 +28,12 @@ Labels on a card:
 - **Window reset — awaiting fresh data**: the window has just reset.
 
 Quota is separate from the login state shown in [Machine details](machine-details.md).
+
+## Codex
+
+Relay asks the Codex app server for the current workspace's limits through `account/rateLimits/read`. The card shows the windows that Codex reports. Only the main five-hour window drives [scheduled messages](scheduled-messages.md). When you switch spaces, Relay clears the old numbers and checks the new space immediately.
+
+Older CLIs without this method use the read-only usage endpoint with a file login. Codex handles login refresh on the host. A failed quota check never switches to another account.
 
 ## The strip above the composer
 

@@ -298,6 +298,18 @@ module.exports = function createGroupRouter(ctx) {
 
   // The work tree a swarm runs in: its pinned `workdir`, falling back to the
   // workspace it was created in for swarms saved before work-tree selection.
+  const codexSpace = () => ctx.codexWorkspaces?.namespace() || '';
+  // A round includes the existing shared transcript. Never feed it to Codex
+  // under a different workspace, even after removing and re-adding the member.
+  function wrongSpace(req, res, group) {
+    if (!group.members.includes('codex')) return false;
+    const expected = req.get('x-codex-space');
+    if (!ctx.codexWorkspaces?.isSwitching() && (group.codexSpace || '') === codexSpace() &&
+        (!expected || expected === ctx.codexWorkspaces?.activeId())) return false;
+    res.status(409).json({ code: 'CODEX_SPACE_CHANGED', error: 'Switch back to the Codex workspace for this swarm.' });
+    return true;
+  }
+
   const runWorkdirOf = (group, workspace) => group.workdir || workspace;
 
   function resolveWorkdir(req, res) {
@@ -391,6 +403,7 @@ module.exports = function createGroupRouter(ctx) {
       return sendPeerError(res, err);
     }
     const group = createGroup(workdir, name, members, {
+      codexSpace: codexSpace(),
       workdir: workTree,
       memberConfigs: normalizeConfigs(req.body.configs, members, linked.configs),
       peers: linked.peers,
@@ -438,6 +451,7 @@ module.exports = function createGroupRouter(ctx) {
       ? req.body.configs
       : {};
     const group = setGroupMembers(workspace, groupId, members, {
+      codexSpace: codexSpace(),
       memberConfigs: normalizeConfigs(
         { ...existing.memberConfigs, ...rawConfigs },
         members,
@@ -472,6 +486,7 @@ module.exports = function createGroupRouter(ctx) {
       return res.status(404).json({ error: 'group not found', code: 'GROUP_NOT_FOUND' });
     }
     const { workspace, group: existing } = found;
+    if (wrongSpace(req, res, existing)) return;
     const oldRunWorkdir = runWorkdirOf(existing, workspace);
     const oldScopeKey = groupScopeKeyFor(oldRunWorkdir, existing.id);
     if (runningScopes.has(oldScopeKey) || scopeChains.has(oldScopeKey)) {
@@ -564,6 +579,7 @@ module.exports = function createGroupRouter(ctx) {
       return res.status(404).json({ error: 'group not found', code: 'GROUP_NOT_FOUND' });
     }
     const { workspace, group } = found;
+    if (wrongSpace(req, res, group)) return;
     const runWorkdir = runWorkdirOf(group, workspace);
     const scopeKey = groupScopeKeyFor(runWorkdir, group.id);
     if (runningScopes.has(scopeKey) || scopeChains.has(scopeKey)) {
@@ -613,6 +629,7 @@ module.exports = function createGroupRouter(ctx) {
       return res.status(404).json({ error: 'group not found', code: 'GROUP_NOT_FOUND' });
     }
     const { workspace, group } = found;
+    if (wrongSpace(req, res, group)) return;
     const runWorkdir = runWorkdirOf(group, workspace);
     const scopeKey = groupScopeKeyFor(runWorkdir, group.id);
     if (runningScopes.has(scopeKey) || scopeChains.has(scopeKey)) {
@@ -676,6 +693,7 @@ module.exports = function createGroupRouter(ctx) {
     }
     const { workspace, group } = found;
 
+    if (wrongSpace(req, res, group)) return;
     // History, member sessions and the agents themselves all run in the swarm's
     // own work tree (falling back to the bucket workspace for legacy swarms).
     const runWorkdir = runWorkdirOf(group, workspace);
@@ -726,6 +744,7 @@ module.exports = function createGroupRouter(ctx) {
     const runState = {
       requestId,
       group: { id: group.id, name: group.name },
+      usesCodex: group.members.includes('codex'),
       session: { id: group.id, name: group.name },
       deviceId,
       scopeKey,
@@ -897,7 +916,7 @@ module.exports = function createGroupRouter(ctx) {
         // History lives under the group scope, but the CLI must resume the
         // member's own private group session — not the group scope key.
         runAgent: (agentKey, p, onEvent, opts) =>
-          base.runAgent(agentKey, p, onEvent, { ...opts, sessionKey: memberSessionKey }),
+          base.runAgent(agentKey, p, onEvent, { ...opts, sessionKey: memberSessionKey, codexSpace: group.codexSpace || '' }),
       };
       const remote = splitMemberKey(memberKey);
       if (remote) {

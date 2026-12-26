@@ -17,7 +17,7 @@ keywords: 额度, 用量, quota, usage, 5 小时, 每周, 重置, 限额
 | 来源 | 显示 |
 |---|---|
 | Claude Code | 5 小时和本周剩余额度、重置时间；可设置定时消息 |
-| Codex | 5 小时和本周剩余额度、重置时间；可设置定时消息 |
+| Codex | 当前 ChatGPT 空间的剩余额度、重置时间，以及部分模型单独的额度 |
 | Cursor | X 系列套餐（如 Premium）一个每周池；旧套餐分「Cursor 模型」和「其他模型」两个池 |
 | Antigravity | Gemini、Claude/GPT、Argon 各自的订阅额度 |
 
@@ -28,6 +28,12 @@ keywords: 额度, 用量, quota, usage, 5 小时, 每周, 重置, 限额
 - **配额窗口已重置，等待最新数据**：窗口刚重置。
 
 额度显示和[机器详情](machine-details.md)里的登录状态是分开的。
+
+## Codex
+
+Relay 调用 Codex 的官方接口 `account/rateLimits/read`，按当前空间实际返回的周期显示额度。只有主额度的 5 小时周期会触发[定时消息](scheduled-messages.md)。切换空间时，Relay 会清除旧额度，立即查询新空间。
+
+旧版 CLI 缺少此接口时，Relay 使用主机上的文件登录凭证查询只读额度接口。登录续期由 Codex 处理，额度查询失败不会切换到其他账号。
 
 ## 输入框上方的额度条
 

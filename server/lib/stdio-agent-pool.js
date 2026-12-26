@@ -54,6 +54,7 @@ function sessionLostError(agentKey, cause) {
 function rpcError(error) {
   const err = new Error((error && error.message) || 'request failed');
   err.code = 'AGENT_REQUEST_FAILED';
+  err.rpcCode = error && error.code;
   err.data = error && error.data;
   return err;
 }
@@ -147,13 +148,22 @@ function createStdioAgentPool(options = {}) {
     return {
       agentKey,
       caps: c.caps,
-      request(method, params) {
+      request(method, params, timeoutMs) {
         if (c.closed) return Promise.reject(sessionLostError(agentKey));
         const id = c.nextId++;
-        return new Promise((resolve, reject) => {
+        let timer;
+        const sent = new Promise((resolve, reject) => {
           c.pending.set(id, { resolve, reject });
+          if (timeoutMs) {
+            timer = setTimeout(() => {
+              c.pending.delete(id);
+              reject(new Error(`${method} timed out`));
+            }, timeoutMs);
+            timer.unref?.();
+          }
           writeFrame(c, { jsonrpc: '2.0', id, method, params });
         });
+        return timer ? sent.finally(() => clearTimeout(timer)) : sent;
       },
       notify(method, params) {
         writeFrame(c, { jsonrpc: '2.0', method, params });
@@ -170,6 +180,10 @@ function createStdioAgentPool(options = {}) {
       // Drivers route inbound traffic by the agent's own session id.
       sessionFor(sessionId) {
         return c.sessions.get(sessionId) || null;
+      },
+      sessionClosed(sessionId) {
+        const entry = c.sessions.get(sessionId);
+        if (entry) dropEntry(entry, new Error('agent closed the conversation'));
       },
       startBackgroundTurn,
       backgroundTaskChanged(entry, taskId, running) {
@@ -703,6 +717,15 @@ function createStdioAgentPool(options = {}) {
     }
   }
 
+  // Steer only the live foreground turn. Never spawn or resume a session to do it.
+  function steer(key, text) {
+    const entry = live.get(key);
+    if (!entry || entry.closed || entry.conn.closed || !entry.turn || entry.turn.cancelled) {
+      return false;
+    }
+    return entry.conn.driver.steer?.(entry, entry.turn, text) ?? false;
+  }
+
   // Run a connection-level driver method without opening a conversation. This
   // is used for protocol-native metadata such as Codex `account/read`. It shares
   // the same process as turns and keeps an otherwise-empty connection warm for
@@ -780,6 +803,14 @@ function createStdioAgentPool(options = {}) {
     if (conn) dropConnection(conn, null, true);
   }
 
+  function hasWork() {
+    return slots.waiting > 0 || [...live.values()].some((entry) =>
+      entry.turn || entry.background || [...entry.backgroundTasks.values()].some(
+        (at) => now() - at < turnTimeoutMs,
+      ),
+    );
+  }
+
   function stats() {
     return {
       live: live.size,
@@ -791,7 +822,7 @@ function createStdioAgentPool(options = {}) {
     };
   }
 
-  return { send, callDriver, forget, shutdown, stats };
+  return { send, steer, callDriver, forget, shutdown, hasWork, stats };
 }
 
 module.exports = { createStdioAgentPool };

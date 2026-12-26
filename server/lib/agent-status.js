@@ -58,7 +58,8 @@ function normalizedAuthMode(value) {
 }
 
 function codexCredential(fsModule, homeDir, environment) {
-  const auth = readJson(fsModule, path.join(homeDir, '.codex', 'auth.json')) || {};
+  const home = environment.CODEX_HOME || path.join(homeDir, '.codex');
+  const auth = readJson(fsModule, path.join(home, 'auth.json')) || {};
   const tokens = (auth && auth.tokens) || {};
   const mode = normalizedAuthMode(auth.auth_mode);
   const hasApiKey =

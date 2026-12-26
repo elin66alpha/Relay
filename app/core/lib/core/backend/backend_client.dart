@@ -96,6 +96,32 @@ class BackendClient {
 
   final ApiTransport _transport;
 
+  void rememberCodexSpace(String machineId, String? spaceId) {
+    if (spaceId == null) {
+      _transport.codexSpaces.remove(machineId);
+    } else {
+      _transport.codexSpaces[machineId] = spaceId;
+    }
+  }
+
+  Future<CodexSpaces> codexSpaces() async => CodexSpaces.fromJson(
+        await _requestJson(
+          'GET',
+          '/api/codex/workspaces',
+          timeout: const Duration(seconds: 35),
+        ),
+      );
+
+  Future<CodexSpaces> switchCodexSpace(String fromId, String id) async =>
+      CodexSpaces.fromJson(
+        await _requestJson(
+          'POST',
+          '/api/codex/workspaces/switch',
+          body: <String, Object?>{'fromId': fromId, 'id': id},
+          timeout: const Duration(seconds: 75),
+        ),
+      );
+
   Future<void> close() async {
     _transport.close();
   }
@@ -569,7 +595,7 @@ class BackendClient {
     return UsageReport.fromJson(decoded.cast<String, Object?>());
   }
 
-  Future<List<QuotaSchedule>> quotaSchedules() async {
+  Future<QuotaScheduleSnapshot> quotaSchedules() async {
     final Object? decoded = await _requestJson(
       'GET',
       '/api/quota-schedules',
@@ -581,10 +607,15 @@ class BackendClient {
     final List<Object?> raw = decoded['schedules'] is List
         ? (decoded['schedules'] as List).cast<Object?>()
         : const <Object?>[];
-    return raw
-        .whereType<Map>()
-        .map((Map item) => QuotaSchedule.fromJson(item.cast<String, Object?>()))
-        .toList(growable: false);
+    return (
+      schedules: raw
+          .whereType<Map>()
+          .map(
+            (Map item) => QuotaSchedule.fromJson(item.cast<String, Object?>()),
+          )
+          .toList(growable: false),
+      codexSpaceId: decoded['codexSpaceId'] as String?,
+    );
   }
 
   Future<QuotaSchedule> createQuotaSchedule({
@@ -592,6 +623,7 @@ class BackendClient {
     required String agentKey,
     required String sessionId,
     required String prompt,
+    String? codexSpaceId,
     String? targetResetsAt,
     bool replaceExisting = false,
   }) async {
@@ -604,6 +636,7 @@ class BackendClient {
         'sessionId': sessionId,
         'prompt': prompt,
         if (replaceExisting) 'replaceExisting': true,
+        if (codexSpaceId != null) 'codexSpaceId': codexSpaceId,
         if (targetResetsAt != null) 'targetResetsAt': targetResetsAt,
       },
       timeout: const Duration(seconds: 20),

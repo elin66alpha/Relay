@@ -73,6 +73,9 @@ class ApiTransport {
   /// The machine every request goes to; null means the active machine.
   final MachineCredential? machine;
 
+  // Optional optimistic guard for Codex requests after another device switches.
+  final Map<String, String> codexSpaces = <String, String>{};
+
   Future<void> writeWorkdir(MachineCredential credential, String dir) =>
       _workdirStore.write(credential.id, dir);
 
@@ -171,6 +174,7 @@ class ApiTransport {
     String accept = 'application/json',
     String contentType = 'application/json',
   }) async {
+    final String? space = codexSpaces[credential.id];
     final String deviceId = await _deviceIdStore.readOrCreate();
     final String deviceName = clientDeviceName();
     final String? workdir = await _workdirStore.read(credential.id);
@@ -180,6 +184,7 @@ class ApiTransport {
       'Authorization': 'Bearer ${credential.token.trim()}',
       'X-Device-Id': deviceId,
       'X-Device-Name': deviceName,
+      if (space != null) 'X-Codex-Space': space,
       // Header values must be ASCII; the backend decodes this.
       if (workdir != null && workdir.isNotEmpty)
         'X-Workdir': Uri.encodeFull(workdir),

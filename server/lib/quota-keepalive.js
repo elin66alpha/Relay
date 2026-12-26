@@ -77,20 +77,23 @@ function fiveHourView(data, stale) {
 function startQuotaKeepalive({ key, readUsage, prime, invalidate, onUsage }) {
   let timer = null;
   let stopped = false;
+  let generation = 0;
   let nextPrimeAllowedAt = 0;
   // Pings since a window was last seen running; each one doubles the floor.
   let idlePrimes = 0;
   let lastFailure = null;
 
   async function tick() {
+    const current = generation;
     let waitMs;
     try {
       const usage = await readUsage();
+      if (current !== generation) return;
       const plan = planKeepalive({
         usage,
         now: Date.now(),
         nextPrimeAllowedAt,
-        canPrime: !!prime,
+        canPrime: !!prime && usage.canPrime !== false,
       });
       waitMs = plan.waitMs;
       lastFailure = null;
@@ -103,24 +106,26 @@ function startQuotaKeepalive({ key, readUsage, prime, invalidate, onUsage }) {
           Date.now() + Math.min(MAX_WAIT_MS, MIN_PRIME_INTERVAL_MS * 2 ** idlePrimes);
         idlePrimes += 1;
         const result = await prime();
+        if (current !== generation) return;
         invalidate();
         console.log(
           `[quota:${key}] keepalive ping sent (HTTP ${result && result.status}); ` +
             'five-hour window restarted',
         );
-      } else if (onUsage && !usage.stale) {
+      } else if (onUsage && !usage.stale && usage.canPrime !== false) {
         // An idle reading right before a ping would report "send a message to
         // start the window"; the verify read after the ping reports instead.
         await onUsage(usage);
       }
     } catch (err) {
+      if (current !== generation) return;
       if (err.message !== lastFailure) {
         console.warn(`[quota:${key}] keepalive failed: ${err.message}`);
       }
       lastFailure = err.message;
       waitMs = ERROR_RETRY_MS;
     }
-    if (stopped) return;
+    if (current !== generation) return;
     timer = setTimeout(tick, clampWait(waitMs));
     if (timer.unref) timer.unref();
   }
@@ -134,8 +139,19 @@ function startQuotaKeepalive({ key, readUsage, prime, invalidate, onUsage }) {
   tick();
 
   return {
+    restart() {
+      // A new workspace has its own reset time and keepalive budget.
+      if (stopped) return;
+      generation += 1;
+      if (timer) clearTimeout(timer);
+      nextPrimeAllowedAt = 0;
+      idlePrimes = 0;
+      lastFailure = null;
+      tick();
+    },
     stop() {
       stopped = true;
+      generation += 1;
       if (timer) clearTimeout(timer);
       timer = null;
     },
@@ -161,7 +177,10 @@ function startClaudeQuotaKeepalive({
 function startCodexQuotaKeepalive({
   readUsage = async () => {
     const data = await getCodexUsage();
-    return fiveHourView(data, data.stale);
+    const usage = fiveHourView(data, data.stale);
+    // A missing or unfamiliar window isn't evidence of an idle five-hour pool.
+    usage.canPrime = usage.utilization != null && data.canPrime !== false;
+    return usage;
   },
   prime = primeCodexSession,
   invalidate = () => invalidateUsageCache('codex'),

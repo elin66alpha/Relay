@@ -89,6 +89,35 @@ async function waitFor(check, timeoutMs = 2000) {
   return false;
 }
 
+test('steering targets a live accepted turn, quotes only accepted input and never starts a new turn', async () => {
+  const { pool, state, done } = makePool();
+  const events = [];
+  assert.equal(await pool.steer('a', 'offline'), false);
+  assert.deepEqual(state(), []);
+  const active = send(pool, 'a', 'hang', { onMessage: (event) => events.push(event) });
+  assert.ok(await waitFor(() => state().some((line) => line.startsWith('accepted '))));
+  await pool.readAccount(); // Drain stdout through the acceptance frame.
+  assert.equal(await pool.steer('other', 'wrong session'), false);
+  assert.equal(await pool.steer('a', 'reject'), false);
+  assert.equal(await pool.steer('a', 'mismatch'), false);
+  assert.deepEqual(events, []);
+  const steering = pool.steer('a', 'redirect');
+  assert.equal(await pool.steer('a', 'double tap'), false);
+  assert.equal(await steering, true);
+  const result = await active;
+  assert.equal(result.result.stopReason, 'completed');
+  assert.deepEqual(events, [
+    { type: 'note', text: 'redirect' },
+    { type: 'delta', text: 'redirected', itemId: 'answer' },
+  ]);
+  assert.equal(await pool.steer('a', 'late'), false);
+  assert.equal(state().filter((line) => line.startsWith('turn ')).length, 1);
+  assert.deepEqual(state().filter((line) => line.startsWith('steer ')),
+    ['reject', 'mismatch', 'redirect'].map((text) =>
+      `steer ${result.sessionId} ${result.result.turn.id} ${text}`));
+  await done();
+});
+
 test('a turn is settled by turn/completed, not by the turn/start response', async () => {
   // This is the shape that separates codex from ACP: turn/start returns as soon
   // as the turn is accepted, so the reply arrives afterwards on the stream.
@@ -112,6 +141,18 @@ test('a turn is settled by turn/completed, not by the turn/start response', asyn
   assert.equal(second.sessionId, first.sessionId, 'same thread');
   assert.equal(state().filter((l) => l.startsWith('start ')).length, 1);
   await done();
+});
+
+test('model/list reads every page and respects host and workspace speed limits', async () => {
+  const { parseCodexCatalog } = require('../lib/model-discovery');
+  for (const policy of ['independent', 'shared', 'blocked']) {
+    const { pool, done } = makePool({ agentEnv: { FAKE_CODEX_SPEED_POLICY: policy } });
+    const models = parseCodexCatalog(await pool.callDriver('listModels'));
+    assert.deepStrictEqual(models.map((model) => model.id), ['first', 'next']);
+    const tiers = policy === 'independent' ? ['ultrafast'] : [];
+    assert.deepStrictEqual(models.map((model) => model.serviceTiers), [tiers, tiers]);
+    await done();
+  }
 });
 
 test('account checks share the persistent app-server and can force refresh', async () => {
@@ -433,4 +474,23 @@ test('a rejected user start still delivers the independent background turn it re
   assert.ok(lines.findIndex((line) => line.startsWith('background-completed ')) <
     lines.findIndex((line) => line.startsWith('rejected ')));
   await done();
+});
+
+test('Codex workspace and quota share the turn connection and release closed threads', async () => {
+  const events = [];
+  const { pool, done } = makePool({ onAccountEvent: (method) => events.push(method) });
+  try {
+    const { sessions: [login] } = await pool.callDriver('listSpaces', true);
+    assert.equal(login.selectedWorkspaceAccountId, 'home');
+    await send(pool, 'main', 'before');
+    assert.equal(pool.stats().live, 1);
+    assert.equal((await pool.callDriver('readRateLimits')).rateLimits.planType, 'plus');
+    const switched = await pool.callDriver('switchSpace', { sessionId: login.sessionId, accountId: 'work' });
+    assert.equal(switched.sessions[0].selectedWorkspaceAccountId, 'work');
+    assert.equal((await pool.callDriver('readRateLimits')).rateLimits.planType, 'team');
+    assert.equal(pool.stats().live, 0);
+    assert.deepEqual(events, ['account/updated']);
+  } finally {
+    await done();
+  }
 });

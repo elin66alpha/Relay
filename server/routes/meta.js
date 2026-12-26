@@ -37,6 +37,7 @@ module.exports = function createMetaRouter(ctx) {
     browserManager,
     buildDiagnostics,
     clearModelDiscoveryCache,
+    codexWorkspaces,
     describeAgent,
     deleteRevokedTokenById,
     eventClients,
@@ -63,6 +64,30 @@ module.exports = function createMetaRouter(ctx) {
     workdirPresence,
   } = ctx;
   const router = express.Router();
+
+  // Workspace metadata and upstream errors may contain account identifiers.
+  // Only Relay's opaque keys, ordinal labels and action states go over HTTP.
+  async function sendWorkspaces(res, read) {
+    res.set('Cache-Control', 'no-store');
+    try {
+      return res.json(await read());
+    } catch (err) {
+      const errors = {
+        CODEX_BUSY: [409, 'Codex is busy. Wait for running tasks to finish.'],
+        CODEX_SPACE_LOGIN: [409, 'Sign in on the backend host to use this workspace.'],
+        CODEX_SPACE_UNKNOWN: [400, 'Unknown Codex workspace.'],
+        CODEX_SPACE_CHANGED: [409, 'Codex workspace changed. Refresh and try again.'],
+      };
+      const code = Object.hasOwn(errors, err.code) ? err.code : 'CODEX_SPACE_UNAVAILABLE';
+      const [status, error] = errors[code] || [503, 'Could not read or switch Codex workspaces.'];
+      return res.status(status).json({ code, error });
+    }
+  }
+
+  router.get('/api/codex/workspaces', (_req, res) =>
+    sendWorkspaces(res, () => codexWorkspaces.list()));
+  router.post('/api/codex/workspaces/switch', (req, res) =>
+    sendWorkspaces(res, () => codexWorkspaces.select(req.body.fromId, req.body.id)));
 
   function verifyCredentialsRequested(req) {
     const value = String(req.query.verifyCredentials || '').toLowerCase();
@@ -201,12 +226,15 @@ module.exports = function createMetaRouter(ctx) {
   // Catalog of selectable model/effort/permission/fast/ultracode options for one agent. Model
   // and effort choices can be discovered from the installed CLI, so no workdir
   // is needed but the result may change after a CLI update.
-  router.get('/api/agent-options', (req, res) => {
+  router.get('/api/agent-options', async (req, res) => {
     const agent = getAgent(String(req.query.agent || '').trim());
     if (!agent) {
       return res.status(400).json({ error: 'agent is required' });
     }
-    // Answers with the catalog it has; a refresh lands by the next open.
+    if (agent.key === 'codex' && codexWorkspaces && getAgentStatuses().codex?.installed) {
+      await codexWorkspaces.refreshCatalog();
+    }
+    // Other providers answer from cache and refresh in the background.
     refreshAgentModels(agent.key);
     return res.json({ ok: true, ...describeAgent(agent.key) });
   });
@@ -301,6 +329,7 @@ module.exports = function createMetaRouter(ctx) {
     const result = await runCliCommand(cli.bin, cli.updateArgs, 180000);
     clearModelDiscoveryCache(agent.key);
     await refreshAgentModels(agent.key, { force: true });
+    if (agent.key === 'codex') await codexWorkspaces?.refreshCatalog(true);
     versionCache.delete(agent.key);
     const after = await cliVersion(agent.key);
     return res.json({
@@ -447,7 +476,7 @@ module.exports = function createMetaRouter(ctx) {
     const client = { res, deviceId, workdir };
     eventClients.add(client);
     workdirPresence.set(workdir, (workdirPresence.get(workdir) || 0) + 1);
-    res.write(`event: ready\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+    res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, codexSpaceId: codexWorkspaces?.activeId() })}\n\n`);
 
     const heartbeat = setInterval(() => {
       res.write(`event: heartbeat\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`);

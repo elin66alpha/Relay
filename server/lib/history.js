@@ -283,12 +283,14 @@ function snippetFor(text, query) {
   return `${prefix}${compact.slice(start, end)}${suffix}`;
 }
 
-function historyScopesFor({ workdir, agentKey }) {
+function historyScopesFor({ workdir, agentKey, codexKey }) {
   const all = ensureLoaded();
   const scopes = [];
   for (const [scopeKey, messages] of Object.entries(all)) {
     const info = scopeInfo(scopeKey);
     if (!info || info.workdir !== workdir) continue;
+    if (info.agentKey === codexKey) info.agentKey = 'codex';
+    else if (info.agentKey === 'codex' || info.agentKey.startsWith('codex:')) continue;
     if (agentKey && info.agentKey !== agentKey) continue;
     scopes.push({
       ...info,
@@ -299,11 +301,11 @@ function historyScopesFor({ workdir, agentKey }) {
   return scopes;
 }
 
-function searchHistory({ workdir, query, agentKey = '', sessionNameFor, includeScope, limit = 50 }) {
+function searchHistory({ workdir, query, agentKey = '', codexKey = 'codex', sessionNameFor, includeScope, limit = 50 }) {
   const needle = String(query || '').trim().toLowerCase();
   if (!needle) return [];
   const matches = [];
-  for (const scope of historyScopesFor({ workdir, agentKey })) {
+  for (const scope of historyScopesFor({ workdir, agentKey, codexKey })) {
     if (typeof includeScope === 'function' && !includeScope(scope.agentKey, scope.sessionId)) {
       continue;
     }

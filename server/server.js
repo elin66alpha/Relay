@@ -20,6 +20,8 @@ const {
   purgeSession,
   shutdownPools,
   inspectCodexAccount,
+  codexPool,
+  onCodexAccountEvent,
   refreshAgentModels,
   agentCommands,
   agentTasks,
@@ -62,7 +64,10 @@ const {
 } = require('./lib/tokens');
 const { createTerminalManager } = require('./lib/terminal-manager');
 const { createBrowserManager } = require('./lib/browser-manager');
-const { buildUsageReport } = require('./lib/usage');
+const {
+  buildUsageReport, configureCodexUsage, resetCodexUsage, invalidateUsageCache,
+} = require('./lib/usage');
+const { createCodexWorkspaces } = require('./lib/codex-workspaces');
 const { describeAgent, CLI } = require('./lib/agent-options');
 const { getSettings, setSettings, deleteSettings } = require('./lib/agent-settings');
 const { recordContextWindow, contextWindowFor } = require('./lib/context-windows');
@@ -77,8 +82,8 @@ const {
 const { buildDiagnostics } = require('./lib/diagnostics');
 const { machineInfo } = require('./lib/machine-info');
 const { backendVersion, startBackendUpdate } = require('./lib/self-update');
-const { getAgentStatuses } = require('./lib/agent-status');
-const { clearModelDiscoveryCache } = require('./lib/model-discovery');
+const { getAgentStatuses, clearAgentStatusCache } = require('./lib/agent-status');
+const { clearModelDiscoveryCache, setCodexCatalog } = require('./lib/model-discovery');
 const { cliCommand } = require('./lib/cli-paths');
 const {
   nextGroupName,
@@ -118,8 +123,8 @@ const {
   touchChatSession,
   deleteChatSession,
   renameChatSession,
-  sessionContextKeyFor,
-  scopeKeyFor,
+  sessionContextKeyFor: baseContextKey,
+  sessionScopeKey,
 } = require('./lib/chat-sessions');
 const { alwaysOnSessions } = require('./lib/always-on-sessions');
 const {
@@ -267,6 +272,46 @@ const runningScopes = new Set();
 // in-flight turn (one conversation's live agent session runs one turn at a
 // time), then runs automatically. Maps scopeKey -> tail Promise.
 const scopeChains = new Map();
+let quotaWatch;
+let codexKeepalive;
+let codexMutations = 0;
+const codexWorkspaces = createCodexWorkspaces({
+  pool: codexPool,
+  setCatalog: setCodexCatalog,
+  busy: () => codexMutations > 0 || [...activeRequests.values()].some((run) =>
+    run.agent?.key === 'codex' || run.usesCodex) ||
+    [...scopeChains.keys()].some((key) => key.split(SCOPE_SEPARATOR)[1] === codexWorkspaces.agentKey()),
+  onChange(activeId) {
+    for (const entry of alwaysOnSessions.list()) {
+      if (entry.agentKey === 'codex') alwaysOnSessions.remove(entry.key);
+    }
+    clearAgentStatusCache();
+    resetCodexUsage();
+    if (quotaWatch) quotaWatch.reset('codex');
+    codexKeepalive?.restart();
+    sendEvent('codex_workspace_changed', { activeId });
+  },
+});
+configureCodexUsage({
+  readRateLimits: () => codexPool.callDriver('readRateLimits'),
+  refreshAccount: () => inspectCodexAccount({ refreshToken: true }),
+  isSwitching: codexWorkspaces.isSwitching,
+});
+onCodexAccountEvent((method) => {
+  if (method === 'account/rateLimits/updated') invalidateUsageCache('codex');
+  else if (!codexWorkspaces.isSwitching() && codexWorkspaces.activeId()) {
+    codexWorkspaces.list().catch(() => {});
+  }
+});
+
+function sessionContextKeyFor(agentKey, workdir) {
+  return baseContextKey(agentKey === 'codex' ? codexWorkspaces.agentKey() : agentKey, workdir);
+}
+
+function scopeKeyFor(agentKey, workdir, sessionId) {
+  return sessionScopeKey(sessionContextKeyFor(agentKey, workdir), sessionId);
+}
+
 // Compress responses before they cross the tunnel. The JavaScript and CanvasKit
 // bundles dominate first-load bytes, so compression materially reduces startup
 // time. `compressible` does not flag application/wasm, so allow it explicitly.
@@ -294,7 +339,7 @@ app.use((req, res, next) => {
   if (CORS_ALLOW_ORIGIN !== '*') res.setHeader('Vary', 'Origin');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Device-Id, X-Device-Name, X-Workdir',
+    'Content-Type, Authorization, X-Device-Id, X-Device-Name, X-Workdir, X-Codex-Space',
   );
   res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -326,6 +371,24 @@ function requireAuth(req, res, next) {
 
 app.use('/api', apiLimiter);
 app.use('/api', requireAuth);
+app.use('/api', (req, res, next) => {
+  if (req.method !== 'POST') return next();
+  const body = req.body || {};
+  const touchesCodex = [body.agent, body.agentKey, body.sourceKey]
+    .some((key) => String(key || '').trim() === 'codex') ||
+    (req.path === '/quota-schedules' && body.replaceExisting === true) ||
+    (req.path === '/session/clear' && !String(body.agent || '').trim()) ||
+    (req.path.startsWith('/group') && ((Array.isArray(body.members) && body.members.includes('codex')) ||
+      findGroup(String(body.groupId || ''))?.group.members.includes('codex')));
+  if (!touchesCodex) return next();
+  const expected = req.get('x-codex-space');
+  if (codexWorkspaces.isSwitching() || (expected && expected !== codexWorkspaces.activeId())) {
+    return res.status(409).json({ code: 'CODEX_SPACE_CHANGED', error: 'Refresh the Codex workspace.' });
+  }
+  codexMutations++;
+  res.once('close', () => { codexMutations--; });
+  return next();
+});
 
 function bearerToken(req) {
   const header = String(req.get('authorization') || '');
@@ -461,6 +524,13 @@ function resolveAgentScope(req, res, options = {}) {
     res.status(status).json(body);
     return null;
   }
+  if (key === 'codex') {
+    const expected = req.get('x-codex-space');
+    if (codexWorkspaces.isSwitching() || (expected && expected !== codexWorkspaces.activeId())) {
+      res.status(409).json({ code: 'CODEX_SPACE_CHANGED', error: 'Refresh the Codex workspace.' });
+      return null;
+    }
+  }
   if (typeof beforeWorkdir === 'function' && beforeWorkdir({ agent, agentKey: key }) === false) return null;
   let workdir = resolvedWorkdir;
   if (!workdir) {
@@ -551,7 +621,10 @@ function agentTurnDependencies() {
     enqueueScope,
     getSettings,
     recordContextWindow,
-    runAgent,
+    async runAgent(key, prompt, onEvent, options) {
+      if (key === 'codex') await codexWorkspaces.verifyTurn(options.sessionKey, options.codexSpace);
+      return runAgent(key, prompt, onEvent, options);
+    },
     runningScopes,
     scopeChains,
     setSettings,
@@ -570,6 +643,7 @@ const backgroundTurnHandler = createBackgroundTurnHandler({
   scopeKeyFor,
 });
 const processDueQuotaSchedules = createQuotaScheduleRunner({
+  codexWorkspaces,
   agentTurnDependencies,
   backgroundTurnHandler,
   createNoopResponder,
@@ -582,6 +656,7 @@ const processDueQuotaSchedules = createQuotaScheduleRunner({
 });
 
 const routeContext = {
+  codexWorkspaces,
   CLI,
   DEFAULT_AGENT,
   ENABLE_QUOTA_WATCH,
@@ -672,7 +747,7 @@ const routeContext = {
   safeDownloadName,
   scopeChains,
   scopeKeyFor,
-  searchHistory,
+  searchHistory: (options) => searchHistory({ ...options, codexKey: codexWorkspaces.agentKey() }),
   sendDirectoryZip,
   sendEvent,
   sendFilesystemError,
@@ -805,7 +880,7 @@ const server = app.listen(PORT, HOST, () => {
   } catch (err) {
     console.error(`Failed to reconcile scheduled messages: ${err.message}`);
   }
-  const quotaWatch = ENABLE_QUOTA_WATCH && createQuotaWatch({
+  quotaWatch = ENABLE_QUOTA_WATCH && createQuotaWatch({
     name: 'app',
     onReset: async (message, info) => {
       sendEvent('quota_reset', {
@@ -839,7 +914,7 @@ const server = app.listen(PORT, HOST, () => {
     });
   }
   if (ENABLE_CODEX_KEEPALIVE) {
-    startCodexQuotaKeepalive({ onUsage: watch('codex') });
+    codexKeepalive = startCodexQuotaKeepalive({ onUsage: watch('codex') });
   }
 });
 terminalManager.attachServer(server, browserManager.handleUpgrade);

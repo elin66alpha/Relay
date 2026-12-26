@@ -166,6 +166,13 @@ tokens. Short-lived access-token expiry is not a login deadline. Machine
 details shows ready state for authenticated agents. Cursor's CLI binary is
 `agent`, not `cursor`.
 
+When the current ChatGPT login has several spaces, use the picker above the
+Codex composer. Relay shows stable numbered labels and keeps the association
+in private `server/codex-workspaces.json`. Preserve that file with chat state
+during migrations. All devices switch together. Finish Codex tasks first.
+To run a Swarm containing a local Codex member, return to its original space.
+The model page shows the speeds available under current workspace policy.
+
 Stored Codex state distinguishes managed ChatGPT, API-key, external-token, and
 host-managed provider modes. An explicit **Recheck** calls `account/read` with
 `refreshToken: true` on Relay's shared Codex app-server; a missing account or a
@@ -173,10 +180,10 @@ rejected refresh marks Codex as requiring authentication, while a transient
 probe failure is reported as a check error and leaves the app's displayed state
 in place.
 Only normalized auth/status fields leave the backend: account identity and
-credential values are discarded. Separately, `server/lib/usage.js` reads the
-Claude Code, Codex, and Cursor tokens for quota reporting and can refresh an
-expired Claude Code or Codex access token atomically in the CLI's credential
-file.
+credential values are discarded. Separately, `server/lib/usage.js` reads
+Claude Code and Cursor tokens for quota reporting and can refresh an expired
+Claude Code access token. Codex handles its own credential refresh through
+the shared app-server.
 
 ## SSH terminal
 
@@ -396,6 +403,12 @@ already ending, it runs as a turn of its own. While Claude has background tasks,
 their count shows beside the context meter and opens a list with Stop per task.
 Typing `/` in the composer lists the slash commands Claude Code offers in that
 workspace; the list is read once and kept for ten minutes.
+
+In a Codex solo chat, **Send now** sends the queued follow-up to the running
+turn using `turn/steer` and its exact turn ID. Relay quotes the accepted text in
+the streamed reply and history. If the turn is over or delivery is uncertain,
+the draft returns to the composer for review. It never starts a new turn
+automatically after a steering attempt.
 
 Antigravity background replies woken by timers, subagents, or background
 commands use the same solo-chat flow and can be stopped with Stop. Relay
@@ -717,10 +730,17 @@ whenever the window is idle, then sleeping until just after the new reset
 moment. It is enabled by default, is billed like an ordinary provider request,
 and can consume quota. Set `ENABLE_CLAUDE_KEEPALIVE=false` to turn it off and
 accept the unknown state; `CLAUDE_KEEPALIVE_MODEL` overrides the model used for
-the ping. Codex works the same way: its usage comes from the read-only
-`/backend-api/wham/usage` endpoint the Codex CLI uses, and an idle account
-reports a fresh five hours on every read, which Relay treats as unknown. The
-Codex keepalive then sends one minimal Responses request and reads it to the
+the ping.
+
+Relay reads Codex quota through the shared app-server's
+`account/rateLimits/read` and uses the limits for the active ChatGPT workspace.
+The usage card includes model-specific windows when available. Switching
+spaces clears the in-memory reading and the five-hour reset baseline. A CLI
+missing this RPC falls back to the read-only `/backend-api/wham/usage` endpoint.
+That fallback and the Codex keepalive require a file login under `CODEX_HOME`
+(default `~/.codex`). An idle account reports a fresh five hours on every read,
+which Relay treats as unknown. The Codex keepalive then sends one minimal
+Responses request and reads it to the
 end, because Codex keeps only a window with recorded usage and a request
 dropped after its headers records none. `ENABLE_CODEX_KEEPALIVE=false` stops
 it, and with it Codex reset alerts and scheduled messages. A ping that leaves

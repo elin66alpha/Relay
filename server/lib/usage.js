@@ -26,8 +26,9 @@ const CLAUDE_KEEPALIVE_MODEL =
 const CLAUDE_CODE_SYSTEM_PROMPT =
   "You are Claude Code, Anthropic's official CLI for Claude.";
 
-const CODEX_AUTH = path.join(os.homedir(), '.codex', 'auth.json');
-const CODEX_CONFIG = path.join(os.homedir(), '.codex', 'config.toml');
+const CODEX_HOME = (process.env.CODEX_HOME || '').trim() || path.join(os.homedir(), '.codex');
+const CODEX_AUTH = path.join(CODEX_HOME, 'auth.json');
+const CODEX_CONFIG = path.join(CODEX_HOME, 'config.toml');
 const CODEX_URL = 'https://chatgpt.com/backend-api/codex/responses';
 const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
 // Socket idle timeout while the keepalive turn streams; it runs a model.
@@ -35,8 +36,6 @@ const CODEX_PRIME_TIMEOUT_MS = 60_000;
 // An idle account reports reset_at = now + the whole window on every read; only
 // a window this many seconds old or more is treated as running.
 const CODEX_IDLE_SLACK_S = 10;
-const CODEX_TOKEN_URL = 'https://auth.openai.com/oauth/token';
-const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const CODEX_CACHE_MS = 60_000;
 const CLAUDE_CACHE_MS = 60_000;
 const USAGE_CACHE_FILE = process.env.RELAY_USAGE_CACHE_FILE
@@ -73,6 +72,8 @@ function attachTimeout(req, url) {
 }
 
 let codexCache = { at: 0, fetchedAt: '', value: null, stale: false };
+let codexClient = {};
+let codexAccountId = null;
 let claudeCache = { at: 0, fetchedAt: '', value: null, stale: false };
 let agyCache = { at: 0, fetchedAt: '', value: null, stale: false };
 let cursorCache = { at: 0, fetchedAt: '', value: null, stale: false };
@@ -114,6 +115,9 @@ class UsageQueryError extends Error {
 }
 
 function persistedRecord(key) {
+  // A host can change its Codex workspace while Relay is offline. Never seed
+  // a new process from a reading whose owner cannot be established.
+  if (key === 'codex') return null;
   const record = usageCacheStore.load()[key];
   if (!record || typeof record !== 'object' || !record.value) return null;
   return {
@@ -141,9 +145,11 @@ function rememberUsageSuccess(key, value, setMemoryCache) {
     fetchedAt,
     value: stripUsageMetadata(value),
   };
-  usageCacheStore.mutate((cache) => {
-    cache[key] = record;
-  });
+  if (key !== 'codex') {
+    usageCacheStore.mutate((cache) => {
+      cache[key] = record;
+    });
+  }
   setMemoryCache({
     at: Date.now(),
     fetchedAt,
@@ -201,9 +207,11 @@ function refreshUsage({ key, fetcher, setMemoryCache }) {
   if (!state.refreshPromise) {
     state.refreshPromise = (async () => {
       try {
-        return rememberUsageSuccess(key, await fetcher(), setMemoryCache);
+        const value = await fetcher();
+        if (state !== usageBackoff[key]) throw new UsageQueryError('Codex workspace changed.');
+        return rememberUsageSuccess(key, value, setMemoryCache);
       } catch (err) {
-        rememberBackoff(key, err);
+        if (state === usageBackoff[key]) rememberBackoff(key, err);
         throw err;
       } finally {
         state.refreshPromise = null;
@@ -259,6 +267,7 @@ async function cachedUsage({
   try {
     return await refreshUsage({ key, fetcher, setMemoryCache });
   } catch (err) {
+    if (state !== usageBackoff[key]) throw err;
     const latestFallback = fallbackRecord(key, getMemoryCache());
     if (latestFallback) return withUsageMetadata(latestFallback, true);
     throw err;
@@ -466,35 +475,25 @@ function readCodexModel() {
   return 'gpt-5.5';
 }
 
-// Codex shares ~/.codex/auth.json with the CLI. The access_token is short-lived,
-// so when our quota probe sees a 401 we refresh it in place with the long-lived
-// refresh_token (same OAuth flow the CLI uses) instead of forcing the user to go
-// run a Codex message in a terminal. Mirrors refreshClaudeToken.
-async function refreshCodexToken(auth) {
-  const refreshToken = auth.tokens && auth.tokens.refresh_token;
-  if (!refreshToken) {
-    throw new Error('Codex credentials are missing refresh_token. Run codex login again.');
+// Quota reads and token refreshes go through the same app-server as chat.
+// Keep the process boundary out of this module (agents.js also imports usage).
+function configureCodexUsage({ readRateLimits, refreshAccount, isSwitching }) {
+  codexClient = { readRateLimits, refreshAccount, isSwitching };
+  resetCodexUsage();
+}
+
+function resetCodexUsage() {
+  // Retire the in-flight promise too. A late answer for the old account must
+  // neither fill the new cache nor impose its backoff on the new workspace.
+  usageBackoff.codex = { until: 0, delayMs: 0, refreshPromise: null, credMtime: 0, lastError: null };
+  codexCache = { at: 0, fetchedAt: '', value: null, stale: false };
+  codexAccountId = null;
+}
+
+function checkCodexWorkspace(state) {
+  if (state !== usageBackoff.codex || codexClient.isSwitching?.()) {
+    throw new UsageQueryError('Codex workspace changed.');
   }
-  const { status, body } = await httpJson('POST', CODEX_TOKEN_URL, {}, {
-    client_id: CODEX_CLIENT_ID,
-    grant_type: 'refresh_token',
-    refresh_token: refreshToken,
-    scope: 'openid profile email',
-  });
-  if (status !== 200 || !body || !body.access_token) {
-    throw new UsageQueryError(`Failed to refresh Codex token (HTTP ${status}).`, status);
-  }
-  auth.tokens = {
-    ...auth.tokens,
-    access_token: body.access_token,
-    id_token: body.id_token || auth.tokens.id_token,
-    refresh_token: body.refresh_token || refreshToken,
-  };
-  auth.last_refresh = new Date().toISOString();
-  const tmp = `${CODEX_AUTH}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(auth, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, CODEX_AUTH);
-  return auth.tokens.access_token;
 }
 
 function codexHeaders(token, accountId, accept) {
@@ -507,21 +506,41 @@ function codexHeaders(token, accountId, accept) {
   };
 }
 
-// Runs one Codex backend request with the CLI's credentials, refreshing the
-// access token once on a 401.
+// Only the optional keepalive and a pre-rateLimits CLI use file credentials.
+// The CLI is the sole writer of auth.json, including any saved workspace data.
+function readCodexTokens() {
+  let tokens;
+  try {
+    tokens = JSON.parse(fs.readFileSync(CODEX_AUTH, 'utf-8')).tokens;
+  } catch (_err) {
+    // Avoid exposing a local path or a JSON parse error containing credentials.
+  }
+  if (!tokens?.access_token) {
+    throw new UsageQueryError('Codex file login unavailable. Check codex login on the host.');
+  }
+  if (codexAccountId && tokens.account_id !== codexAccountId) {
+    throw new UsageQueryError('Codex workspace changed.');
+  }
+  return tokens;
+}
+
 async function withCodexAuth(call) {
-  const auth = JSON.parse(fs.readFileSync(CODEX_AUTH, 'utf-8'));
-  let token = auth.tokens && auth.tokens.access_token;
-  const accountId = (auth.tokens && auth.tokens.account_id) || '';
-  if (!token) {
-    throw new Error('Codex credentials were not found. Run codex login.');
+  const state = usageBackoff.codex;
+  checkCodexWorkspace(state);
+  const tokens = readCodexTokens();
+  const accountId = tokens.account_id || '';
+  const res = await call(tokens.access_token, accountId);
+  if (res.status !== 401 || !codexClient.refreshAccount) return res;
+  checkCodexWorkspace(state);
+  try {
+    await codexClient.refreshAccount();
+  } catch (_err) {
+    throw new UsageQueryError('Codex login refresh failed. Check codex login on the host.');
   }
-  let res = await call(token, accountId);
-  if (res.status === 401) {
-    token = await refreshCodexToken(auth);
-    res = await call(token, accountId);
-  }
-  return res;
+  checkCodexWorkspace(state);
+  const refreshed = readCodexTokens();
+  if ((refreshed.account_id || '') !== accountId) throw new UsageQueryError('Codex workspace changed.');
+  return call(refreshed.access_token, accountId);
 }
 
 function codexWindow(window) {
@@ -546,9 +565,81 @@ function codexUsageFromWham(body) {
   };
 }
 
-// The read-only endpoint the Codex CLI itself reads limits from; it runs no
-// model and spends no quota.
+// Convert only documented quota fields. Account IDs, credits, banners, and
+// authentication details must stay off the wire and out of Relay state.
+function codexUsageFromRateLimits(result, now = Date.now()) {
+  const buckets = result?.rateLimitsByLimitId;
+  const main = buckets?.codex ?? result?.rateLimits;
+  if (!main || typeof main !== 'object') throw new UsageQueryError('Missing Codex rate limits.');
+  const usage = {
+    plan: main.planType || result.rateLimits?.planType || 'Unknown',
+    quotas: [],
+    // Only old servers omit this field. An explicit null cannot establish recovery.
+    canPrime: (!Object.hasOwn(result, 'ordinaryUsageAllowed') ||
+      result.ordinaryUsageAllowed === true) && !main.spendControlReached,
+  };
+  function addWindows(bucket, name) {
+    for (const kind of ['primary', 'secondary']) {
+      const window = bucket?.[kind];
+      if (!window || !Number.isFinite(window.usedPercent)) continue;
+      const mins = window.windowDurationMins;
+      const seconds = window.resetsAt;
+      const idle = window.usedPercent === 0 && mins > 0 &&
+        Math.abs(seconds - now / 1000 - mins * 60) < CODEX_IDLE_SLACK_S;
+      const reset = seconds > 0 && !idle ? new Date(seconds * 1000) : null;
+      const block = {
+        utilization: clampPercent(window.usedPercent),
+        resets_at: reset && Number.isFinite(reset.getTime()) ? reset.toISOString() : null,
+      };
+      const key = mins === 300 ? 'five_hour' : mins === 10080 ? 'seven_day' : null;
+      if (!name && key) {
+        usage[key] = block;
+        usage.quotas.push(quotaItem(key, key === 'five_hour' ? '5 hour quota' : 'Weekly quota', block));
+      } else {
+        const label = name || 'Codex';
+        const period = key === 'five_hour' ? '5h' : key === 'seven_day' ? 'weekly' : null;
+        const duration = mins > 0 ? (mins % 60 ? mins + ' min' : (mins / 60) + 'h') : kind;
+        const item = quotaItem('codex_' + usage.quotas.length, period ? label : label + ' · ' + duration, block);
+        if (period) item.window = period;
+        usage.quotas.push(item);
+      }
+    }
+  }
+  addWindows(main, null);
+  for (const [id, bucket] of Object.entries(buckets || {})) {
+    if (id === 'codex' || id === main.limitId) continue;
+    addWindows(bucket, bucket?.limitName || bucket?.normalModelSlug || id);
+  }
+  return usage;
+}
+
 async function fetchCodexUsage() {
+  if (codexClient.readRateLimits) {
+    const state = usageBackoff.codex;
+    let timer;
+    try {
+      const result = await Promise.race([
+        codexClient.readRateLimits(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('timeout')), USAGE_HTTP_TIMEOUT_MS);
+        }),
+      ]);
+      checkCodexWorkspace(state);
+      const usage = codexUsageFromRateLimits(result);
+      codexAccountId = result.accountId || null;
+      return usage;
+    } catch (err) {
+      // Only old CLIs lacking the RPC need the read-only HTTP fallback.
+      // Never use a different credential on a login, policy or network error.
+      if (err.rpcCode !== -32601 && err.code !== -32601 &&
+          !/method not found|unknown (?:method|variant).*account\/rateLimits\/read/i.test(err.message)) {
+        throw new UsageQueryError('Codex quota unavailable. Check the ChatGPT login on the host.');
+      }
+      checkCodexWorkspace(state);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   const res = await withCodexAuth((token, accountId) =>
     httpJson('GET', CODEX_USAGE_URL, codexHeaders(token, accountId, 'application/json')),
   );
@@ -590,7 +681,7 @@ async function primeCodexSession() {
   if (res.status === 429) return { status: res.status };
   if (res.status !== 200 || !res.raw.includes('response.completed')) {
     throw new UsageQueryError(
-      `Codex keepalive request failed (HTTP ${res.status}). ${res.raw.slice(0, 200)}`.trim(),
+      `Codex keepalive request failed (HTTP ${res.status}).`,
       res.status,
     );
   }
@@ -598,7 +689,9 @@ async function primeCodexSession() {
 }
 
 async function getCodexUsage() {
-  return cachedUsage({
+  const state = usageBackoff.codex;
+  checkCodexWorkspace(state);
+  const usage = await cachedUsage({
     key: 'codex',
     ttlMs: CODEX_CACHE_MS,
     getMemoryCache: () => codexCache,
@@ -607,6 +700,8 @@ async function getCodexUsage() {
     },
     fetcher: fetchCodexUsage,
   });
+  checkCodexWorkspace(state);
+  return usage;
 }
 
 function clampPercent(value) {
@@ -1165,6 +1260,7 @@ const USAGE_SOURCES = [
       detail: r.plan || '',
       asOf: r.fetchedAt || null,
       stale: !!r.stale,
+      quotas: r.quotas,
       fiveHour: r.five_hour,
       sevenDay: r.seven_day,
     }),
@@ -1250,5 +1346,8 @@ module.exports = {
   primeClaudeSession,
   primeCodexSession,
   codexUsageFromWham,
+  codexUsageFromRateLimits,
+  configureCodexUsage,
+  resetCodexUsage,
   buildUsageReport,
 };

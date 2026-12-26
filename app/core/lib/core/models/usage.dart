@@ -24,7 +24,7 @@ class UsageQuota {
   final double? remainingPercent;
   final String? resetsAt;
 
-  /// `5h` or `weekly` when [label] names only the model group (Antigravity);
+  /// `5h` or `weekly` when [label] names only the model group;
   /// the app appends the localized window.
   final String? window;
 
@@ -105,6 +105,17 @@ class UsageReport {
   final List<UsageAgent> agents;
   final bool hasStale;
 
+  UsageReport withoutAgent(String key) {
+    final List<UsageAgent> remaining = agents
+        .where((UsageAgent agent) => agent.key != key)
+        .toList(growable: false);
+    return UsageReport(
+      createdAt: createdAt,
+      agents: remaining,
+      hasStale: remaining.any((UsageAgent agent) => agent.stale),
+    );
+  }
+
   /// This report with [other]'s agents replacing same-key entries in place and
   /// new ones appended, so per-source queries can land one at a time.
   UsageReport merge(UsageReport other) {
@@ -119,6 +130,11 @@ class UsageReport {
     );
   }
 }
+
+typedef QuotaScheduleSnapshot = ({
+  List<QuotaSchedule> schedules,
+  String? codexSpaceId,
+});
 
 class QuotaSchedule {
   const QuotaSchedule({

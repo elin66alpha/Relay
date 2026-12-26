@@ -49,6 +49,18 @@ function fileStamp(filePath) {
 const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
 const SAFE_EFFORT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
+// serviceTiers is authoritative, including an empty list. The older field
+// contains names instead of objects. A CLI predating both keeps its Fast toggle.
+function codexServiceTiers(item, speedPolicy) {
+  const raw = item.serviceTiers ?? item.service_tiers ??
+    item.additionalSpeedTiers ?? item.additional_speed_tiers;
+  if (!Array.isArray(raw)) return speedPolicy?.fast === false ? [] : undefined;
+  return raw.map((tier) => typeof tier === 'string' ? tier : tier?.id)
+    .filter((id) => id === 'ultrafast'
+      ? speedPolicy?.ultrafast !== false
+      : speedPolicy?.fast !== false && (id === 'priority' || id === 'fast'));
+}
+
 function optionLabel(id) {
   if (id === 'xhigh') return 'Extra high';
   return id
@@ -123,6 +135,7 @@ function parseCodexCatalog(raw) {
       ? requestedDefault
       : efforts[0] && efforts[0].id;
 
+    const serviceTiers = codexServiceTiers(item, parsed.speedPolicy);
     seen.add(id);
     models.push({
       id,
@@ -134,6 +147,7 @@ function parseCodexCatalog(raw) {
       args: ['-m', cliModel],
       efforts,
       defaultEffort,
+      ...(serviceTiers && { serviceTiers }),
       _priority:
         Number.isFinite(Number(item.priority)) ? Number(item.priority) : index,
       _isDefault: item.isDefault === true,
@@ -147,6 +161,16 @@ function parseCodexCatalog(raw) {
       a._index - b._index,
   );
   return models.map(({ _priority, _isDefault, _index, ...model }) => model);
+}
+
+// model/list reflects the active workspace's entitlements. Keep this override
+// only in memory and invalidate it together with discovery when switching.
+let codexCatalog = null;
+
+function setCodexCatalog(raw) {
+  const models = parseCodexCatalog(raw);
+  codexCatalog = models.length ? models : null;
+  cache.delete('codex');
 }
 
 function codexHome() {
@@ -434,6 +458,7 @@ function stampFor(agentKey, bin) {
 // catalog. Cached by binary/cache stamps so CLI and catalog updates refresh it.
 function discoverModels(agentKey) {
   if (DISABLED) return null;
+  if (agentKey === 'codex' && codexCatalog) return codexCatalog;
   const strategy = STRATEGIES[agentKey];
   if (!strategy) return reportedModelsFor(agentKey);
   const now = Date.now();
@@ -473,6 +498,7 @@ function discoverModels(agentKey) {
 }
 
 function clearModelDiscoveryCache(agentKey) {
+  if (!agentKey || agentKey === 'codex') codexCatalog = null;
   if (agentKey) cache.delete(agentKey);
   else cache.clear();
 }
@@ -485,6 +511,7 @@ module.exports = {
   hermesModelOptions,
   parseClaudeCatalog,
   parseCodexCatalog,
+  setCodexCatalog,
   parseCursorCatalog,
   parseOpenCodeModels,
   recordCursorCatalog,

@@ -12,6 +12,7 @@ const {
   getWorkspaceRoot,
   isInsideDir,
 } = require('./workdir');
+const { SPACE_FILE } = require('./codex-workspaces');
 const { TOKENS_FILE } = require('./tokens');
 const { SERVICE_ACCOUNT_FILE } = require('./fcm');
 const { CURSOR_CONFIG_DIR, cursorAuthFile, agyAuthFile } = require('./cli-paths');
@@ -57,7 +58,10 @@ const SENSITIVE_PATHS = [
   path.join(SERVER_DIR, 'fcm-service-account.json'),
   path.join(os.homedir(), '.ssh'),
   path.join(os.homedir(), '.claude', '.credentials.json'),
+  SPACE_FILE,
+  SPACE_FILE + '.tmp',
   path.join(os.homedir(), '.codex', 'auth.json'),
+  ...(process.env.CODEX_HOME ? [path.resolve(process.env.CODEX_HOME, 'auth.json')] : []),
   cursorAuthFile(),
   agyAuthFile(),
   // Relay's own Cursor config: model choices, settings and session transcripts.

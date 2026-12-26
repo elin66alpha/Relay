@@ -417,7 +417,9 @@ function agentCommands(agentKey, workdir) {
 
 // codex speaks its own app-server protocol rather than ACP, but the pool
 // mechanics are shared. See codex-session-pool.js.
+let accountListener;
 const codexPool = createCodexSessionPool({
+  onAccountEvent: (method) => accountListener?.(method),
   agentKey: 'codex',
   turnTimeoutMs: TIMEOUT_MS,
   isAlwaysOn,
@@ -836,8 +838,9 @@ function stopAgentTask(agentKey, sessionKey, taskId) {
   return agentKey === 'claude' ? claudePool.stopTask(sessionKey, taskId) : Promise.resolve(false);
 }
 
-// Adds a message to the turn a chat is running. Only Claude takes one midway.
+// Adds a message to the turn a chat is running.
 function steerAgent(agentKey, sessionKey, text) {
+  if (agentKey === 'codex') return codexPool.steer(sessionKey, text);
   return agentKey === 'claude' && claudePool.steer(sessionKey, text, quote(text));
 }
 
@@ -931,6 +934,11 @@ function codexEventEmitter(onEvent) {
     }
     if (event.type === 'delta') {
       pushText(event.itemId, event.text);
+      return;
+    }
+    if (event.type === 'note') {
+      // A steer accepted by Codex gets its own segment in the shared reply.
+      pushText(event, quote(event.text));
       return;
     }
     const item = event.item || {};
@@ -1348,5 +1356,7 @@ module.exports = {
   refreshAgentModels,
   shutdownPools,
   inspectCodexAccount,
+  codexPool,
+  onCodexAccountEvent(listener) { accountListener = listener; },
   claudeBackgroundTurn,
 };

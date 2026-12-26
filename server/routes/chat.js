@@ -233,16 +233,23 @@ module.exports = function createChatRouter(ctx) {
   });
 
   // Adds a message to the turn that is running instead of queueing it behind.
-  router.post('/api/chat/steer', (req, res) => {
+  router.post('/api/chat/steer', async (req, res) => {
     const runState = activeTurn(req, res);
     if (!runState) return undefined;
     const text = String(req.body.prompt || '').trim();
     if (!acceptsPrompt(text, res)) return undefined;
     const { agent, cancelled, running, scopeKey } = runState;
-    if (cancelled || !running || !steerAgent(agent.key, scopeKey, text)) {
-      return res.status(409).json({ error: 'the turn takes no message now', code: 'NOT_STEERABLE' });
+    // Only a solo user chat has a steerable foreground Codex turn. A hidden
+    // Swarm member, an automatic reply or a compaction cannot take user input.
+    const solo = runState.recordHistory === true && runState.session?.kind !== 'swarm';
+    if (!cancelled && running && (agent.key !== 'codex' || solo)) {
+      try {
+        if (await steerAgent(agent.key, scopeKey, text)) return res.json({ ok: true });
+      } catch (_err) {
+        return res.status(502).json({ error: 'message delivery unknown', code: 'STEER_UNCONFIRMED' });
+      }
     }
-    return res.json({ ok: true });
+    return res.status(409).json({ error: 'the turn takes no message now', code: 'NOT_STEERABLE' });
   });
 
   router.post('/api/chat/tasks/stop', async (req, res) => {
