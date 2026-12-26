@@ -92,9 +92,17 @@ function createTools({ getClient, state, machineName }) {
     return state.workdir;
   }
 
-  async function activeSessionId(agent, workdir) {
-    const sessions = await relay().json('/api/sessions', { query: { agent }, workdir });
-    return sessions.activeSessionId;
+  // Named explicitly on every call: without an id the settings route means Main,
+  // the chat routes the active session.
+  async function sessionFor(args, agent, workdir) {
+    const given = String(args.sessionId || '').trim();
+    if (given) return given;
+    return (await relay().json('/api/sessions', { query: { agent }, workdir })).activeSessionId;
+  }
+
+  // What the agent still runs after its reply; absent when nothing does.
+  function backgroundTasks({ tasks }) {
+    return tasks && tasks.length ? { backgroundTasks: tasks } : {};
   }
 
   async function soloTask({ requestId, agent, sessionId, workdir, ...args }) {
@@ -120,7 +128,9 @@ function createTools({ getClient, state, machineName }) {
           Date.parse(message.createdAt)) / 1000,
       ),
       ...(status === 'running' ? { progress: (metadata.progressLines || []).slice(-8) } : {}),
+      ...(status === 'error' ? { code: metadata.errorCode } : {}),
       reply: page(message.content, args),
+      ...backgroundTasks(history),
     };
   }
 
@@ -166,7 +176,7 @@ function createTools({ getClient, state, machineName }) {
     },
     {
       name: 'relay_agent_settings',
-      description: 'Get or set the model, effort, permission, fast and ultracode selection of one chat session. Ids come from relay_agent_options; only the groups you pass change.',
+      description: 'Get or set the model, effort, permission, fast and ultracode selection of one chat session. Ids come from relay_agent_options; only the groups you pass change. A new Claude Code session normally starts on "bypass", which skips every permission check.',
       inputSchema: schema({
         action: { type: 'string', enum: ['get', 'set'] },
         agent: AGENT,
@@ -179,14 +189,18 @@ function createTools({ getClient, state, machineName }) {
       }, ['action', 'agent']),
       async handler(args) {
         const agent = required(args, 'agent');
+        const workdir = await ensureWorkdir();
+        const sessionId = await sessionFor(args, agent, workdir);
         if (args.action === 'get') {
-          return relay().json('/api/agent-settings', { query: { agent, sessionId: args.sessionId } });
+          const current = await relay().json('/api/agent-settings', { query: { agent, sessionId }, workdir });
+          return { ...current, sessionId };
         }
-        const body = { agent, sessionId: args.sessionId };
+        const body = { agent, sessionId };
         for (const group of ['model', 'effort', 'permission', 'fast', 'ultracode']) {
           if (typeof args[group] === 'string') body[group] = args[group];
         }
-        return relay().json('/api/agent-settings', { method: 'POST', body });
+        const saved = await relay().json('/api/agent-settings', { method: 'POST', body, workdir });
+        return { ...saved, sessionId };
       },
     },
     {
@@ -197,7 +211,7 @@ function createTools({ getClient, state, machineName }) {
     },
     {
       name: 'relay_chat',
-      description: 'Send a message to one agent in the current workdir. Returns the reply when it finishes within waitSeconds; otherwise status "running" with a requestId to poll with relay_task.',
+      description: 'Send a message to one agent in the current workdir. Returns the reply when it finishes within waitSeconds; otherwise status "running" with a requestId to poll with relay_task. backgroundTasks lists what the agent still runs after replying; what it says when they end is a new message in relay_history.',
       inputSchema: schema({
         agent: AGENT,
         prompt: { type: 'string' },
@@ -208,7 +222,7 @@ function createTools({ getClient, state, machineName }) {
         const agent = required(args, 'agent');
         const prompt = required(args, 'prompt');
         const workdir = await ensureWorkdir();
-        const sessionId = String(args.sessionId || '').trim() || (await activeSessionId(agent, workdir));
+        const sessionId = await sessionFor(args, agent, workdir);
         const requestId = randomUUID();
         let queued = false;
         const result = await relay().stream('/api/chat', { agent, prompt, sessionId, requestId }, {
@@ -224,16 +238,12 @@ function createTools({ getClient, state, machineName }) {
         if (!result.done) {
           return { status: queued ? 'queued' : 'running', ...turn, hint: 'Poll relay_task with requestId, agent, sessionId and workdir.' };
         }
-        if (result.type === 'agent_done') {
-          return { status: 'done', ...turn, reply: page(result.payload.message && result.payload.message.content, args) };
-        }
-        if (result.type === 'agent_cancelled') return { status: 'cancelled', ...turn };
-        return { status: 'error', ...turn, error: result.payload.error, code: result.payload.code };
+        return soloTask(turn);
       },
     },
     {
       name: 'relay_task',
-      description: 'Status of a turn started by relay_chat (pass agent) or relay_swarm_chat (pass groupId): running/done/cancelled/error, recent progress lines, and the reply paged by offset/maxChars.',
+      description: 'Status of a turn started by relay_chat (pass agent) or relay_swarm_chat (pass groupId): running/done/cancelled/error, recent progress lines, the reply paged by offset/maxChars, and backgroundTasks the agent still runs.',
       inputSchema: schema({
         requestId: { type: 'string' },
         agent: AGENT,
@@ -253,16 +263,40 @@ function createTools({ getClient, state, machineName }) {
       },
     },
     {
+      name: 'relay_steer',
+      description: 'Add a message to a turn that is still running, without stopping it: the agent reads it after its current step. If the turn was already ending, the answer is a new message in relay_history. NOT_STEERABLE or REQUEST_NOT_FOUND means it was not taken (the agent cannot, or the turn is over): send it with relay_chat.',
+      inputSchema: schema({
+        requestId: { type: 'string' },
+        prompt: { type: 'string' },
+        workdir: { type: 'string', description: 'The workdir returned with the requestId (default: current).' },
+      }, ['requestId', 'prompt']),
+      handler: (args) => relay().json('/api/chat/steer', {
+        method: 'POST',
+        body: { requestId: required(args, 'requestId'), prompt: required(args, 'prompt') },
+        workdir: String(args.workdir || '').trim() || undefined,
+      }),
+    },
+    {
       name: 'relay_cancel',
-      description: 'Stop a running turn (agent chat) or round (pass groupId for a swarm).',
+      description: 'Stop a running turn (requestId), a swarm round (requestId and groupId), or one background task (taskId from backgroundTasks, with agent and sessionId).',
       inputSchema: schema({
         requestId: { type: 'string' },
         groupId: { type: 'string' },
+        taskId: { type: 'string' },
+        agent: AGENT,
+        sessionId: SESSION,
         workdir: { type: 'string', description: 'The workdir returned with the requestId (default: current).' },
-      }, ['requestId']),
+      }),
       async handler(args) {
-        const requestId = required(args, 'requestId');
         const workdir = String(args.workdir || '').trim() || undefined;
+        if (String(args.taskId || '').trim()) {
+          return relay().json('/api/chat/tasks/stop', {
+            method: 'POST',
+            body: { agent: required(args, 'agent'), sessionId: args.sessionId, taskId: args.taskId.trim() },
+            workdir,
+          });
+        }
+        const requestId = required(args, 'requestId');
         const route = String(args.groupId || '').trim() ? '/api/group/chat/cancel' : '/api/chat/cancel';
         return relay().json(route, { method: 'POST', body: { requestId }, workdir });
       },
@@ -305,6 +339,7 @@ function createTools({ getClient, state, machineName }) {
           workdir: history.workdir,
           session: history.session,
           contextWindow: history.contextWindow,
+          ...backgroundTasks(history),
           total: history.messages.length,
           messages: history.messages.slice(Math.max(0, end - limit), end).map((item) => messageSummary(item, maxChars)),
         };

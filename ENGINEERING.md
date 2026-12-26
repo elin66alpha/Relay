@@ -86,7 +86,7 @@ script is under `scripts/` except the Node tools in `server/scripts/`.
 | scripts/dev/backend-sandbox | Ubuntu 24.04 Docker sandbox (`relay-sandbox`, non-root `relay`, `relay-sandbox-home` volume, host loopback `127.0.0.1:18787`) for testing Linux backend bundles and `update.sh` upgrades without colliding with the host backend | `sandbox.sh` (`build`, `install <tarball>`, `update [version]`, `shell`, `status`, `destroy`) | Docker, `scripts/install/unix` |
 | mcp/index.js | stdio entry: decrypts the credential once, newline-delimited JSON-RPC loop; env `RELAY_CREDENTIAL` (JSON or path), `RELAY_CREDENTIAL_PASSPHRASE`, optional `RELAY_WORKDIR`, `RELAY_MCP_NAME` | stdin/stdout | mcp/lib/* |
 | mcp/lib/{credential,protocol}.js | `relay.credentials.v1` decryption with the app's limits, refusing `*.trycloudflare.com`; MCP initialize/ping/tools/list/tools/call | decryptCredential; createMcpHandler | node:crypto |
-| mcp/lib/{relay-client,tools,terminal}.js | HTTP/SSE client sending Bearer, `x-workdir`, `x-device-id`; 17 tools mapped onto `/api/*`; terminal over the ticket WebSocket | createRelayClient, createTools, runTerminal | Relay HTTP API only (never `server/lib`) |
+| mcp/lib/{relay-client,tools,terminal}.js | HTTP/SSE client sending Bearer, `x-workdir`, `x-device-id`; 18 tools mapped onto `/api/*`; terminal over the ticket WebSocket | createRelayClient, createTools, runTerminal | Relay HTTP API only (never `server/lib`) |
 
 Dependency direction: mcp -> Relay HTTP API (no code import of server/); server routes -> lib -> json-store; app/shell -> app/core; within app/core/lib, features/chat -> other features -> core. Nothing outside features/chat imports it, the other features import each other without cycles, and core imports no feature.
 
@@ -366,8 +366,14 @@ architecture change (see Changes).
   cancel a turn when its client disconnects, and `relay_task` reads the result
   from history (`<requestId>:assistant`, or ids prefixed by the requestId in a
   Swarm), so polling survives MCP restarts and dropped connections.
+- Every session-scoped call names its session, resolved to the active one when
+  the bot gives none. The settings routes take a missing `sessionId` as Main, so
+  passing it on would change a session the bot is not talking to.
+- MCP never sends `interactive`: a bot reads a question or a plan as the reply
+  and answers with its next message, so no turn waits on a bot that may not poll.
 - Not mapped: wallpaper, push/FCM registration, multi-machine switching (one
-  MCP entry per backend), token management, the app's local screens, and
+  MCP entry per backend), token management, always-on sessions, the localhost
+  Browser, backend updates, the slash command list, the app's local screens, and
   Swarm members on other machines (MCP holds no other machine's credential to
   send, so their turns end with `PEER_NOT_LINKED`).
 
@@ -552,7 +558,7 @@ architecture change (see Changes).
 | One backend setup for Linux and macOS: extract the shared tarball and run its root `./install.sh` for six steps including the open/isolated file access choice and the port. Setup uses apt-get and PM2 on Linux (offering to start at boot) or Homebrew and launchd on macOS. On every OS the network mode defaults to Tailscale on a tailnet, a Quick Tunnel install warns that its URL changes, and setup names the folder Relay is already installed from. The bundled `scripts/install/unix/update.sh` verifies and applies upgrades | scripts/install/unix | active |
 | App update (at start-up and from Settings → Check for updates: compares with the latest GitHub release, then downloads its asset and hands it to the system: Android package installer, Windows replaces the app folder and restarts, Linux opens the .deb, macOS unpacks in Downloads; iOS only reports, Web updates with its backend) | features/settings (update_check, app_update), features/chat (start-up call) | active |
 | Backend update (Machine details shows the backend version and, when a release is newer, Update and restart; `POST /api/backend-update`, `version` in `GET /api/machine`; host entries are the bundled Unix update.sh and Windows `update.cmd`; an update that has not changed the version after ten minutes says it did not finish) | self-update, routes/meta, scripts/install/unix/update.sh, scripts/install/windows/update.ps1, features/machines | active |
-| Relay MCP for personal agents (stdio; status, chat/task/cancel, history, sessions, agent options/settings/update, workdir, files, Swarms, usage, quota schedules, machine, terminal) | mcp | active |
+| Relay MCP for personal agents (stdio; status, chat/task/steer/cancel, background tasks, history, sessions, agent options/settings/update, workdir, files, Swarms, usage, quota schedules, machine, terminal) | mcp | active |
 
 Deprecated features stay listed until their code is deleted, then the row is
 removed.
@@ -594,7 +600,7 @@ navigation on 2026-11-09.
 - `(cd server && node --test test/group-peer.test.js)` -> "# fail 0"; covers a remote member's turn, cancel forwarded to the peer, PEER_NOT_LINKED / PEER_UNAUTHORIZED / PEER_UNREACHABLE with the other members unaffected, mentions in both directions, nothing created on a failed add, and the peer token absent from state, history, events, responses and logs.
 - (Two backends A and B, the app holding both credentials) New swarm on A lists B's usable agents under B's name; adding B's Claude creates a "Swarm: <name>" session on B while B keeps its previous active session; `@<B's Claude>` replies in A's transcript labelled "Claude Code (<B name>)"; Stop during that reply stops it on B; on a device without B's credential the member chip shows "This device is not connected to that machine".
 - `npm --prefix mcp test` -> "# fail 0"; `server/node_modules/.bin/eslint -c server/eslint.config.js mcp` -> exit 0
-- (Backend running, a credential made with `npm --prefix server run credential -- --label <bot>`) `RELAY_CREDENTIAL=<json> RELAY_CREDENTIAL_PASSPHRASE=<password> node mcp/index.js` answers `tools/list` with 17 tools; `relay_status` lists the agents, `relay_terminal` with `echo ok` returns `ok`, and a `relay_chat` that outlasts `waitSeconds` returns `running` and then `done` from `relay_task`.
+- (Backend running, a credential made with `npm --prefix server run credential -- --label <bot>`) `RELAY_CREDENTIAL=<json> RELAY_CREDENTIAL_PASSPHRASE=<password> node mcp/index.js` answers `tools/list` with 18 tools; `relay_status` lists the agents, `relay_terminal` with `echo ok` returns `ok`, and a `relay_chat` that outlasts `waitSeconds` returns `running` and then `done` from `relay_task`.
 - On Windows, `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release/test_windows_setup.ps1` -> setup contract passed, without host service changes; a bundle missing `server/scripts/setup-status.js` reports an incomplete extraction, repeated `.env` rewrites keep non-ASCII comments byte-for-byte, a bundle's `runtime\node` leads PATH ahead of the user PATH, and the user PATH sync appends CLI folders and the bundled Node once, keeps `%VARIABLES%` unexpanded, skips an unchanged rewrite and is undone by uninstall (registry access stubbed), `Start-RelayProcess` called with captured stdout returns while the started process keeps running and writing its log, and a PID file whose start time does not match (a PID reused after a reboot) or a PID-only file naming a process other than node/cloudflared is not treated as running and is not killed by Stop-RelayProcess.
 - Windows backend ZIP (`scripts/release/package_windows_backend.ps1`): entries use `/`, dependency trees come first and the top-level `.cmd` launchers last, so a partly extracted folder has no `setup.cmd` yet; the bundle contains no `Setup.exe` and `bundle-info.json` has no `setupGui` field.
 - Windows release bundle: `setup.cmd` provides install/reinstall, CLI selection, Web on/off, open/isolated file access, all four network modes, status, token create/delete/list/re-show, an agent terminal with the backend's PATH, and uninstall with retained backend state; Web and API share Node. Setup appends folders holding an agent CLI, and the bundled Node when the host has none, to the user PATH, records them in `%LOCALAPPDATA%\Relay\user-path.json`, and uninstall removes only those.

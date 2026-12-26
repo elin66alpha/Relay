@@ -65,23 +65,36 @@ const base = {
   'GET /api/sessions': json({ activeSessionId: 's2', sessions: [] }),
 };
 
-test('relay_chat returns a reply that finishes within the wait', async (t) => {
-  const backend = await startBackend({
-    ...base,
+// A chat turn that ends with `event` and is stored in history as `message`.
+function finishedTurn(event, message, history = {}) {
+  let requestId = '';
+  return {
     'POST /api/chat': (req, res) => {
+      ({ requestId } = req.body);
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      sse(res, 'ready', { requestId: req.body.requestId });
+      sse(res, 'ready', { requestId });
       sse(res, 'agent_delta', { text: 'hel' });
-      sse(res, 'agent_done', { message: { content: 'hello' } });
+      sse(res, event, {});
       res.end();
     },
-  });
+    'GET /api/history': (req, res) => json({
+      workdir: '/w',
+      session: { id: req.query.sessionId },
+      messages: [{ id: `${requestId}:assistant`, role: 'assistant', createdAt: new Date().toISOString(), ...message }],
+      ...history,
+    })(req, res),
+  };
+}
+
+test('relay_chat returns a reply that finishes within the wait', async (t) => {
+  const backend = await startBackend({ ...base, ...finishedTurn('agent_done', { content: 'hello' }) });
   t.after(backend.close);
   const result = await backend.call('relay_chat', { agent: 'claude', prompt: 'hi' });
   assert.equal(result.status, 'done');
   assert.equal(result.reply.content, 'hello');
   assert.equal(result.sessionId, 's2');
   assert.equal(result.workdir, '/w');
+  assert.equal('backgroundTasks' in result, false);
   const chat = backend.requests.find((req) => req.path === '/api/chat');
   assert.equal(chat.headers.authorization, 'Bearer tok');
   assert.equal(chat.headers['x-workdir'], '/w');
@@ -90,6 +103,68 @@ test('relay_chat returns a reply that finishes within the wait', async (t) => {
     { agent: chat.body.agent, prompt: chat.body.prompt, sessionId: chat.body.sessionId },
     { agent: 'claude', prompt: 'hi', sessionId: 's2' },
   );
+});
+
+test('relay_chat reports what still runs after the reply, and one task can be stopped', async (t) => {
+  const tasks = [{ id: 'b1', description: 'Run the build' }];
+  const backend = await startBackend({
+    ...base,
+    ...finishedTurn('agent_done', { content: 'started' }, { tasks }),
+    'POST /api/chat/tasks/stop': json({ ok: true }),
+    'POST /api/chat/cancel': json({ ok: true }),
+  });
+  t.after(backend.close);
+  const chat = await backend.call('relay_chat', { agent: 'claude', prompt: 'build' });
+  assert.equal(chat.status, 'done');
+  assert.deepEqual(chat.backgroundTasks, tasks);
+  const history = await backend.call('relay_history', { action: 'get', agent: 'claude' });
+  assert.deepEqual(history.backgroundTasks, tasks);
+
+  await backend.call('relay_cancel', { taskId: 'b1', agent: 'claude', sessionId: 's2' });
+  assert.equal(backend.requests.at(-1).path, '/api/chat/tasks/stop');
+  assert.deepEqual(backend.requests.at(-1).body, { agent: 'claude', sessionId: 's2', taskId: 'b1' });
+  await backend.call('relay_cancel', { requestId: 'r1' });
+  assert.equal(backend.requests.at(-1).path, '/api/chat/cancel');
+  await assert.rejects(backend.call('relay_cancel', {}), /requestId is required/);
+});
+
+test('a failed turn returns its code with what was written', async (t) => {
+  const backend = await startBackend({
+    ...base,
+    ...finishedTurn('agent_error', { content: 'half\n\nusage limit', metadata: { errorCode: 'AGENT_ERROR' } }),
+  });
+  t.after(backend.close);
+  const result = await backend.call('relay_chat', { agent: 'claude', prompt: 'hi' });
+  assert.deepEqual([result.status, result.code, result.reply.content], ['error', 'AGENT_ERROR', 'half\n\nusage limit']);
+});
+
+test('relay_steer adds to a running turn and keeps the refusal code', async (t) => {
+  const backend = await startBackend({
+    'POST /api/chat/steer': (req, res) => (req.body.requestId === 'r1'
+      ? json({ ok: true })
+      : json({ error: 'the turn takes no message now', code: 'NOT_STEERABLE' }, 409))(req, res),
+  });
+  t.after(backend.close);
+  await backend.call('relay_steer', { requestId: 'r1', prompt: 'also this', workdir: '/w2' });
+  assert.deepEqual(backend.requests[0].body, { requestId: 'r1', prompt: 'also this' });
+  assert.equal(backend.requests[0].headers['x-workdir'], '/w2');
+  await assert.rejects(backend.call('relay_steer', { requestId: 'r2', prompt: 'x' }), { code: 'NOT_STEERABLE' });
+});
+
+test('settings without a sessionId go to the session relay_chat uses, not Main', async (t) => {
+  const backend = await startBackend({
+    ...base,
+    'GET /api/agent-settings': json({ ok: true, settings: { permission: 'plan' } }),
+    'POST /api/agent-settings': json({ ok: true, settings: { permission: 'plan' } }),
+  });
+  t.after(backend.close);
+  const saved = await backend.call('relay_agent_settings', { action: 'set', agent: 'claude', permission: 'plan' });
+  assert.equal(backend.requests.at(-1).body.sessionId, 's2');
+  assert.equal(saved.sessionId, 's2');
+  await backend.call('relay_agent_settings', { action: 'get', agent: 'claude' });
+  assert.equal(backend.requests.at(-1).query.sessionId, 's2');
+  await backend.call('relay_agent_settings', { action: 'get', agent: 'claude', sessionId: 'default' });
+  assert.equal(backend.requests.at(-1).query.sessionId, 'default');
 });
 
 test('a long turn returns running, then relay_task reads its progress and reply', async (t) => {
@@ -154,17 +229,16 @@ test('backend errors keep their code', async (t) => {
 test('relay_workdir set switches the workdir sent with later calls', async (t) => {
   const backend = await startBackend({
     'POST /api/workdir': (req, res) => json({ ok: true, dir: `${req.body.path}/canonical`, created: req.body.create })(req, res),
-    'GET /api/agent-settings': json({ ok: true, settings: { model: 'opus' } }),
     'POST /api/agent-settings': (req, res) => json({ ok: true, settings: req.body })(req, res),
   });
   t.after(backend.close);
   const result = await backend.call('relay_workdir', { action: 'set', path: '/p', create: true });
   assert.equal(result.dir, '/p/canonical');
   assert.equal(backend.state.workdir, '/p/canonical');
-  await backend.call('relay_agent_settings', { action: 'set', agent: 'claude', effort: 'high', model: 'opus', ultracode: 'on' });
+  await backend.call('relay_agent_settings', { action: 'set', agent: 'claude', sessionId: 's1', effort: 'high', model: 'opus', ultracode: 'on' });
   const settings = backend.requests.at(-1);
   assert.equal(settings.headers['x-workdir'], '/p/canonical');
-  assert.deepEqual(settings.body, { agent: 'claude', effort: 'high', model: 'opus', ultracode: 'on' });
+  assert.deepEqual(settings.body, { agent: 'claude', sessionId: 's1', effort: 'high', model: 'opus', ultracode: 'on' });
 });
 
 test('relay_files reads text in pages, reports binary, and writes by directory and name', async (t) => {

@@ -22,6 +22,8 @@
   shows above the composer and opens a list with Stop for each.
 - **Slash commands**: typing `/` with Claude Code lists its commands and filters
   them as you type.
+- **Relay MCP**: `relay_steer` adds a message to a running turn; replies list the
+  background tasks Claude still runs, and `relay_cancel` can stop one of them.
 - **Auto permission** for Claude Code: Claude checks each action and refuses
   risky ones. Not offered on an isolated install.
 
@@ -61,6 +63,9 @@
   before the failure is kept, and an expired login shows the sign-in notice.
 - A command Claude Code was not allowed to run now shows among the steps as
   `Blocked`.
+- Relay MCP: `relay_agent_settings` without a `sessionId` changed Main, while
+  `relay_chat` used the active session, so a permission set for a new session
+  did not apply to it. Both now use the active session.
 - The Web client with push enabled showed no notice when another session in the
   open workspace finished.
 

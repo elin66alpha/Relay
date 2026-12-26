@@ -13,6 +13,7 @@ const INSTRUCTIONS = [
   'Relay drives the coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, Hermes) on one backend machine.',
   'Start with relay_status. Every agent runs in this connection\'s workdir (relay_workdir); conversations are shared with the user\'s Relay app.',
   'relay_chat returns the reply if it finishes within waitSeconds; otherwise poll relay_task with the returned requestId, agent, sessionId and workdir.',
+  'An agent that needs a decision ends its turn with the question or plan as its reply: answer with the next relay_chat. To approve a plan, first set a permission that allows the work.',
   'Change model or reasoning effort with relay_agent_options then relay_agent_settings; check quota with relay_usage.',
 ].join(' ');
 

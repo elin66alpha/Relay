@@ -295,7 +295,7 @@ Tools (each returns JSON text; long text is paged with `offset`/`maxChars`):
 |---|---|
 | `relay_status` | backend status, this connection's workdir, agents with installed/authed/usable |
 | `relay_agent_options`, `relay_agent_settings`, `relay_agent_update` | model, effort, permission, fast and Ultracode choices; get/set them per session; update a CLI |
-| `relay_chat`, `relay_task`, `relay_cancel` | send to an agent; poll a turn's status, progress lines and reply; stop it |
+| `relay_chat`, `relay_task`, `relay_steer`, `relay_cancel` | send to an agent; poll a turn's status, progress lines, reply and remaining background tasks; add a message to a running turn; stop a turn or one background task |
 | `relay_history` | newest messages, one message paged, search, Markdown export |
 | `relay_sessions` | list, create, activate, rename, delete, clear |
 | `relay_workdir` | get, set (optionally create), recent |
@@ -306,7 +306,8 @@ Tools (each returns JSON text; long text is paged with `offset`/`maxChars`):
 | `relay_terminal` | type into this credential's own PTY and read the output |
 
 Not available: wallpaper, push registration, switching machines (add one MCP
-server per backend), token management, and the app's local settings screens.
+server per backend), token management, always-on sessions, the localhost
+Browser, updating the backend, and the app's local settings screens.
 
 Behaviour to know:
 
@@ -314,6 +315,15 @@ Behaviour to know:
   `status: "running"` with a `requestId`. The backend keeps running the turn;
   call `relay_task` with the returned `requestId`, `agent`, `sessionId` and
   `workdir` until it is `done`, `cancelled` or `error`.
+- Claude Code can go on working in the background after its reply.
+  `backgroundTasks` then lists what still runs, and what Claude says when it
+  ends is a new message in `relay_history`, not part of that `requestId`.
+- Claude's questions and plans never wait for a bot: Claude ends its turn with
+  the question or plan as the reply, and the next `relay_chat` answers it. To
+  approve a plan, first set a permission other than Plan only.
+- A tool called without `sessionId` uses the agent's active session. A new
+  Claude Code session starts on Bypass (Auto-accept edits on an isolated
+  install), so set `permission` first when the bot should do less.
 - The workdir belongs to the MCP process, so switching it moves no other device.
   Conversations are shared: the app shows the bot's messages in the same
   workdir, agent and session, sending a message makes that session active there,
